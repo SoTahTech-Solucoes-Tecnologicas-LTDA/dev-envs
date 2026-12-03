@@ -1,0 +1,103 @@
+# dev-envs
+
+Ambientes de desenvolvimento em Docker com múltiplas contas de Claude Code, OpenAI Codex, Gemini CLI e GitHub CLI. Cada ambiente tem seu workspace, ferramentas locais, histórico de terminal e daemon Docker. Os perfis de contas podem ser exclusivos ou compartilhados entre ambientes.
+
+Crie `pessoal`, `trabalho`, `cliente` ou os nomes que fizerem sentido. Nenhuma conta, chave SSH ou configuração de máquina acompanha o repositório.
+
+## Instalação rápida
+
+Requisitos no computador: **Linux, Bash, Python 3.10+, Git, Docker Engine e plugin Docker Compose**. O Docker deve funcionar com seu usuário, sem `sudo`. Para o editor, VS Code com a extensão **Dev Containers** é opcional. A primeira construção baixa imagens e pacotes e pode levar vários minutos.
+
+```bash
+git clone <URL-DESTE-REPOSITORIO> ~/dev-envs
+cd ~/dev-envs
+./setup.sh --start
+```
+
+O assistente pergunta os nomes dos ambientes e, opcionalmente, o nome/e-mail para commits. Cria os perfis vazios, ajusta UID/GID ao usuário atual, constrói a imagem e inicia os ambientes. Faça login somente nas ferramentas que você utilizar:
+
+```bash
+./bin/dev-ctl login claude pessoal
+./bin/dev-ctl login codex pessoal
+./bin/dev-ctl login gemini pessoal
+./bin/dev-ctl login gh pessoal
+./bin/dev-ctl enter pessoal
+```
+
+A pasta pode ficar em qualquer caminho gravável, normalmente dentro de `~`, inclusive com espaços. Não depende do nome do usuário nem da distribuição Linux. O suporte validado inicialmente é Linux x86_64 com Docker Engine local; WSL2 com Engine no Linux é uma alternativa a validar. macOS, Windows nativo, Docker remoto e Docker rootless não são alvos validados desta versão.
+
+Instale os pré-requisitos pelas instruções oficiais: [Docker Engine](https://docs.docker.com/engine/install/), [Compose](https://docs.docker.com/compose/install/linux/) e [Dev Containers](https://code.visualstudio.com/docs/devcontainers/containers).
+
+## Configuração por arquivo
+
+```bash
+cp config.example.json config.local.json
+# Edite os nomes, perfis e identidades em config.local.json.
+./setup.sh --config config.local.json --start
+```
+
+O arquivo local é ignorado pelo Git. Sem interação, também é possível configurar diretamente:
+
+```bash
+./setup.sh --env pessoal --env trabalho --git-name "Seu Nome" --git-email "voce@example.com" --start
+```
+
+Use `--no-build` para somente criar os arquivos, sem acessar Docker ou rede. Repetir o setup preserva os ambientes existentes, suas customizações e contas. Para editar um ambiente existente, use os comandos de perfil/montagem ou seu `envs/<nome>/config.json`.
+
+## Comandos do dia a dia
+
+| Ação | No computador |
+| --- | --- |
+| Ver ambientes e perfis selecionados | `./bin/dev-ctl status` |
+| Subir/parar todos | `./bin/dev-ctl up all` / `./bin/dev-ctl down all` |
+| Terminal de um ambiente | `./bin/dev-ctl enter trabalho` |
+| VS Code no workspace | `./bin/dev-ctl code trabalho` |
+| Criar ambiente com contas próprias | `./bin/dev-ctl new-env cliente` |
+| Criar ambiente usando contas de outro | `./bin/dev-ctl new-env projeto trabalho` |
+| Criar outro perfil de conta | `./bin/dev-ctl profile add codex pesquisa` |
+| Selecionar perfil de forma persistente | `./bin/dev-ctl switch trabalho codex pesquisa` |
+| Montar pasta do computador | `./bin/dev-ctl mount trabalho ~/projetos/meu-app app` |
+| Abrir a pasta montada | `./bin/dev-ctl code trabalho /ext/app` |
+| Usar as contas no host | `./bin/with-env trabalho gh auth status` |
+| Ver todos os comandos | `./bin/dev-ctl help` |
+
+Dentro do container: `cli-status`, `cli-login`, `cli-run`, `switch-cli`, `use-cli`, `proj` e `dev-pkg`. A seleção persistente vale para novos processos; sessões de CLI já abertas precisam ser encerradas e reabertas.
+
+Atalhos são opcionais e só alteram seu Bash quando você pede:
+
+```bash
+./bin/dev-ctl install-alias
+source ~/.bashrc
+dev-trabalho
+code-trabalho
+```
+
+O comando guarda uma cópia inicial em `~/.bashrc.dev-envs.bak`. Depois de criar/remover ambientes, execute `install-alias` novamente para atualizar os atalhos.
+
+## O que está incluído
+
+- Node.js 22, npm, Python do Ubuntu, uv/uvx, Git, GitHub CLI, cliente Docker e Compose.
+- Claude Code, Codex e Gemini CLI instalados na imagem, sem logins prévios.
+- Ferramentas globais em `vault/shared`; ferramentas locais por ambiente em `vault/_local`.
+- Integração com VS Code Server e instalação de extensões de Claude Code e Codex na primeira conexão.
+- Pastas de projetos persistentes e uma pasta de transferência compartilhada.
+- Backups privados, criptografia opcional com `age` e exportação pública do código.
+
+Ferramentas adicionais e MCPs podem ser instalados por cada usuário; não são importados do computador automaticamente. As versões de CLI e a imagem uv seguem os canais configurados no Dockerfile, por padrão `latest`; para uma imagem reproduzível, fixe versões e digests antes de construir.
+
+## Dados e limites do isolamento
+
+`vault/`, ambientes gerados, `workspaces/` e `backups/` são locais e ignorados pelo Git. A publicação contém apenas código, exemplos e documentação. `export-kit` gera um pacote **público sem contas**; `backup` gera um pacote **privado com credenciais**.
+
+Cada ambiente enxerga o cofre inteiro e a pasta de transferência. DinD usa um container privilegiado e compartilha o kernel do computador; não constitui uma barreira para executar código hostil. Pastas montadas são graváveis. `with-env` executa diretamente com as permissões do usuário do host. Consulte os [limites de segurança](docs/ARQUITETURA-E-SEGURANCA.md).
+
+## Documentação e contribuição
+
+- [Guia rápido](GUIA-RAPIDO.md)
+- [Guia completo](docs/GUIA-COMPLETO-DE-USO.md)
+- [Arquitetura e segurança](docs/ARQUITETURA-E-SEGURANCA.md)
+- [Migração e publicação](docs/MIGRACAO-E-PUBLICACAO.md)
+- [Como contribuir e testar](CONTRIBUTING.md)
+- [Resultados e limites da validação](docs/VALIDACAO.md)
+
+Licença [MIT](LICENSE).

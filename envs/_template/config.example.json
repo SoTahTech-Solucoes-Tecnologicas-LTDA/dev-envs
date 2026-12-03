@@ -1,0 +1,13 @@
+{
+  "name": "cliente",
+  "profiles": {
+    "claude": "cliente",
+    "codex": "cliente",
+    "gemini": "cliente",
+    "gh": "cliente"
+  },
+  "port_start": 3100,
+  "web_port": 8081,
+  "subnet": null,
+  "mounts": []
+}

@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -e
+
+TARGET="${1:-all}"
+
+update_pkg() {
+    local name="$1"
+    local pkg="$2"
+    local bin="$3"
+    echo -e "\033[1;36m🔄 Atualizando ${name} (${pkg}) na camada global (/vault/shared/npm-global)...\033[0m"
+    local before_ver
+    before_ver="$("${bin}" --version 2>/dev/null || echo 'N/A')"
+    mkdir -p /vault/shared/npm-global
+    NPM_CONFIG_PREFIX=/vault/shared/npm-global npm install -g "${pkg}@latest"
+    local after_ver
+    after_ver="$(PATH="/vault/shared/npm-global/bin:${PATH}" "${bin}" --version 2>/dev/null || echo 'N/A')"
+    echo -e "\033[1;32m✔ ${name}: ${before_ver} -> ${after_ver} (disponível em todos os containers)\033[0m"
+    echo ""
+}
+
+case "${TARGET}" in
+    claude)
+        update_pkg "Claude Code" "@anthropic-ai/claude-code" "claude"
+        ;;
+    codex)
+        update_pkg "OpenAI Codex" "@openai/codex" "codex"
+        ;;
+    gemini)
+        update_pkg "Google Gemini CLI" "@google/gemini-cli" "gemini"
+        ;;
+    all)
+        update_pkg "Claude Code" "@anthropic-ai/claude-code" "claude"
+        update_pkg "OpenAI Codex" "@openai/codex" "codex"
+        update_pkg "Google Gemini CLI" "@google/gemini-cli" "gemini"
+        ;;
+    *)
+        echo "Uso: cli-update [claude|codex|gemini|all]"
+        exit 1
+        ;;
+esac

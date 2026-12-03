@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "${DEV_COMMON:-/usr/local/lib/dev-envs/common.sh}"
+cli="$(dev_cli "${1:-}")"
+profile="${2:-}"
+dev_name "$profile"
+dev_defaults
+if [ ! -d "${VAULT_ROOT}/${cli}/${profile}" ]; then
+    echo "Crie primeiro com cli-profile add ${cli} ${profile}." >&2
+    exit 1
+fi
+mkdir -p "${VAULT_ROOT}/_state"
+exec 9>"${VAULT_ROOT}/_state/${ENV_NAME}.lock"
+flock 9
+dev_read_state "${VAULT_ROOT}/_state/${ENV_NAME}.env"
+key="${cli^^}_PROFILE"
+printf -v "$key" '%s' "$profile"
+dev_apply_profile "$cli" "$profile"
+dev_write_state
+printf '%s: %s -> %s. Inicie novos processos para aplicar a seleção.\n' "$ENV_NAME" "$cli" "$profile"

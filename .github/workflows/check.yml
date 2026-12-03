@@ -1,0 +1,25 @@
+name: Checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Host regression tests
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Bash syntax
+        run: python3 tests/check-shell.py
+  docker:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build validation image
+        run: docker build -t dev-envs-validation:local --build-arg USER_UID="$(id -u)" --build-arg USER_GID="$(id -g)" docker
+      - name: Seed nested test image
+        run: docker pull alpine:latest
+      - name: Integration
+        run: python3 tests/docker-isolation.py --image dev-envs-validation:local

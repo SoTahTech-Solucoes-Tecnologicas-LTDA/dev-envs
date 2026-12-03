@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# O VS Code Server é instalado pelo Dev Containers na primeira conexão.
+# Aguarda em segundo plano no entrypoint; pode ser executado manualmente para reparar.
+find_server() {
+    local candidate
+    for candidate in "$HOME"/.vscode-server/bin/*/bin/code-server \
+                     "$HOME"/.vscode-server/cli/servers/*/server/bin/code-server; do
+        if [ -x "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+server=""
+while ! server="$(find_server)"; do
+    if [ "${1:-}" != '--wait' ]; then
+        echo 'VS Code Server ainda não está disponível. Abra este ambiente com code-<ambiente> e tente novamente.' >&2
+        exit 1
+    fi
+    sleep 5
+done
+
+extensions_dir="${DEV_EXTENSIONS_DIR:-/vault/shared/vscode-extensions}"
+mkdir -p "$extensions_dir"
+# Os ambientes compartilham a pasta: apenas um instalador altera o índice por vez.
+exec 9>"$extensions_dir/.install.lock"
+flock 9
+installed="$("$server" --extensions-dir "$extensions_dir" --list-extensions)"
+for extension in openai.chatgpt anthropic.claude-code; do
+    if ! grep -Fxiq "$extension" <<< "$installed"; then
+        "$server" --extensions-dir "$extensions_dir" --install-extension "$extension"
+    fi
+done
+"$server" --extensions-dir "$extensions_dir" --list-extensions --show-versions

@@ -1,0 +1,32 @@
+# Toda configuração real é local, inclusive nomes de ambientes e identidades.
+.dev-envs/
+config.local.json
+.env
+.env.*
+!.env.example
+
+# Cofre, sessões, extensões, runtimes, chaves e ferramentas: nunca publicar.
+/vault/*
+!/vault/README.md
+
+# Ambientes gerados; o template público é a única exceção.
+/envs/*
+!/envs/README.md
+!/envs/_template/
+
+# Os projetos têm seus próprios repositórios.
+/workspaces/*
+!/workspaces/README.md
+
+# Backups privados continuam privados, mesmo criptografados.
+/backups/*
+!/backups/README.md
+
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

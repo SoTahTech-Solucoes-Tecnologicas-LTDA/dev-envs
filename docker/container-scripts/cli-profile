@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "${DEV_COMMON:-/usr/local/lib/dev-envs/common.sh}"
+case "${1:-list}" in
+    list|ls) exec cli-status ;;
+    add)
+        cli="$(dev_cli "${2:-}")"
+        profile="${3:-}"
+        dev_name "$profile"
+        dev_ensure_profile "$cli" "$profile"
+        echo "Perfil criado. Autentique com cli-login ${cli} ${profile}."
+        ;;
+    *) echo 'Uso: cli-profile list | cli-profile add CLI PERFIL' >&2; exit 1 ;;
+esac

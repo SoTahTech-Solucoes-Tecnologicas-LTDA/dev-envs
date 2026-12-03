@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "${DEV_COMMON:-/usr/local/lib/dev-envs/common.sh}"
+cli="$(dev_cli "${1:-}")"
+profile="${2:-}"
+if [ -z "$profile" ]; then
+    case "$cli" in
+        claude) profile="$(basename "$(readlink -f "${CLAUDE_CONFIG_DIR:-${DEV_HOME}/.claude}")")" ;;
+        codex) profile="$(basename "$(readlink -f "${CODEX_HOME:-${DEV_HOME}/.codex}")")" ;;
+        gemini)
+            profile="$(basename "${GEMINI_CLI_HOME:-$(dirname "$(readlink -f "${DEV_HOME}/.gemini")")}")"
+            ;;
+        gh) profile="$(basename "$(readlink -f "${GH_CONFIG_DIR:-${DEV_HOME}/.config/gh}")")" ;;
+    esac
+fi
+dev_name "$profile"
+dev_ensure_profile "$cli" "$profile"
+dev_profile_context "$cli" "$profile"
+echo "Login ${cli}: ${profile}"
+case "$cli" in
+    claude) claude auth login; claude auth status ;;
+    codex)
+        if [ "${HOST_NETWORK_LOGIN:-false}" = true ]; then codex login; else codex login --device-auth; fi
+        codex login status
+        ;;
+    gemini)
+        echo 'Autentique no Gemini e use /quit para sair.'
+        if [ "${HOST_NETWORK_LOGIN:-false}" = true ]; then gemini; else NO_BROWSER=true gemini; fi
+        ;;
+    gh)
+        echo 'O token ficará no cofre local, protegido pelas permissões do usuário.'
+        gh auth login --insecure-storage --git-protocol https --hostname github.com
+        gh auth setup-git --hostname github.com
+        gh auth status
+        echo 'Identidade de commits: dev-ctl identity PERFIL "Seu Nome" "voce@example.com" (no host).'
+        ;;
+esac

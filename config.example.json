@@ -1,0 +1,18 @@
+{
+  "environments": [
+    {
+      "name": "pessoal",
+      "git": { "name": "Seu Nome", "email": "voce@example.com" }
+    },
+    {
+      "name": "trabalho",
+      "profiles": {
+        "claude": "trabalho",
+        "codex": "pesquisa",
+        "gemini": "trabalho",
+        "gh": "trabalho"
+      },
+      "git": { "name": "Seu Nome Profissional", "email": "voce@empresa.example" }
+    }
+  ]
+}

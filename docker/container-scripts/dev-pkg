@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+set -e
+
+source "${DEV_COMMON:-/usr/local/lib/dev-envs/common.sh}"
+dev_defaults
+ENV_LABEL="${ENV_NAME:-dev}"
+LOCAL_BASE="/vault/_local/${ENV_LABEL}"
+SHARED_BASE="/vault/shared"
+
+ACTION="${1:-status}"
+shift || true
+
+sync_global_skills() {
+    mkdir -p "${SHARED_BASE}/skills"
+    local count=0
+    for sdir in "${SHARED_BASE}/skills"/*; do
+        [ -d "${sdir}" ] || continue
+        local sname
+        sname="$(basename "${sdir}")"
+        for cprof in /vault/claude/*; do
+            [ -d "${cprof}" ] || continue
+            mkdir -p "${cprof}/skills"
+            ln -sfn "${sdir}" "${cprof}/skills/${sname}"
+        done
+        for xprof in /vault/codex/*; do
+            [ -d "${xprof}" ] || continue
+            mkdir -p "${xprof}/skills"
+            ln -sfn "${sdir}" "${xprof}/skills/${sname}"
+        done
+        count=$((count + 1))
+    done
+    echo -e "\033[1;32m✔ ${count} skill(s) globais de /vault/shared/skills sincronizadas com todos os perfis Claude e Codex!\033[0m"
+}
+
+show_status() {
+    echo "======================================================================"
+    echo -e " 🧰 \033[1;36mGERENCIADOR DE PACOTES & RUNTIMES — AMBIENTE [${ENV_LABEL}]\033[0m"
+    echo "======================================================================"
+    echo -e " ⚙️  \033[1mRUNTIMES ATIVOS NESTE CONTAINER:\033[0m"
+    echo -e "   • Node.js      : $(node -v 2>/dev/null || echo 'N/A') ($(which node 2>/dev/null || echo 'N/A'))"
+    echo -e "   • NPM          : $(npm -v 2>/dev/null || echo 'N/A')"
+    echo -e "   • Python 3     : $(python3 --version 2>/dev/null || echo 'N/A') ($(which python3 2>/dev/null || echo 'N/A'))"
+    echo -e "   • uv / uvx     : $(uv --version 2>/dev/null || echo 'N/A') ($(which uv 2>/dev/null || echo 'N/A'))"
+    echo -e "   • Docker       : $(docker --version 2>/dev/null || echo 'N/A')"
+    echo -e "   • Compose      : $(docker compose version 2>/dev/null || echo 'N/A')"
+    echo ""
+    echo -e " 🌍 \033[1mCAMADA GLOBAL (/vault/shared — compartilhada com TODOS os containers):\033[0m"
+    echo -e "   • Binários (/vault/shared/bin):"
+    ls -1 "${SHARED_BASE}/bin" 2>/dev/null | sed 's/^/     - /' || echo "     (vazio)"
+    echo -e "   • Tools Python/uv Globais (/vault/shared/uv/tools):"
+    ls -1 "${SHARED_BASE}/uv/tools" 2>/dev/null | grep -v '^\.' | sed 's/^/     - /' || echo "     (vazio)"
+    echo -e "   • Binários NPM Globais (/vault/shared/npm-global/bin):"
+    ls -1 "${SHARED_BASE}/npm-global/bin" 2>/dev/null | sed 's/^/     - /' || echo "     (vazio)"
+    echo -e "   • Skills Globais (/vault/shared/skills):"
+    ls -1 "${SHARED_BASE}/skills" 2>/dev/null | sed 's/^/     - /' || echo "     (vazio)"
+    echo ""
+    echo -e " 📦 \033[1mCAMADA LOCAL DESTE AMBIENTE (${LOCAL_BASE} — isolada e persistente):\033[0m"
+    echo -e "   • Binários Locais (~/.local/bin):"
+    ls -1 "/home/vscode/.local/bin" 2>/dev/null | sed 's/^/     - /' || echo "     (vazio)"
+    echo -e "   • Binários NPM Locais (${LOCAL_BASE}/npm-global/bin):"
+    ls -1 "${LOCAL_BASE}/npm-global/bin" 2>/dev/null | sed 's/^/     - /' || echo "     (vazio)"
+    echo -e "   • Versões Node.js Locais (${LOCAL_BASE}/n/n/versions/node):"
+    ls -1 "${LOCAL_BASE}/n/n/versions/node" 2>/dev/null | sed 's/^/     - v/' || echo "     (usando Node v22 padrão da imagem)"
+    echo "----------------------------------------------------------------------"
+    echo " 💡 Comandos rápidos do dev-pkg:"
+    echo "   • dev-pkg global npm install <pkg>  -> Instala pacote NPM p/ TODOS os containers"
+    echo "   • dev-pkg local npm install <pkg>   -> Instala pacote NPM SÓ neste container"
+    echo "   • dev-pkg global uv install <pkg>   -> Instala tool Python (uv) p/ TODOS os containers"
+    echo "   • dev-pkg local uv install <pkg>    -> Instala tool Python (uv) SÓ neste container"
+    echo "   • dev-pkg node <18|20|22|lts>       -> Muda a versão do Node.js SÓ neste container"
+    echo "   • dev-pkg python <3.11|3.12|3.13>   -> Instala versão do Python via uv neste container"
+    echo "   • dev-pkg sync-skills               -> Sincroniza /vault/shared/skills com todos os CLIs"
+    echo "======================================================================"
+}
+
+case "${ACTION}" in
+    status|st|list)
+        show_status
+        ;;
+    global)
+        mgr="${1:-}"
+        sub="${2:-install}"
+        shift 2 || true
+        case "${mgr}" in
+            npm)
+                mkdir -p "${SHARED_BASE}/npm-global"
+                echo -e "\033[1;36m🌍 [GLOBAL NPM] Executando: npm ${sub} -g $* em ${SHARED_BASE}/npm-global...\033[0m"
+                NPM_CONFIG_PREFIX="${SHARED_BASE}/npm-global" npm "${sub}" -g "$@"
+                ;;
+            uv)
+                mkdir -p "${SHARED_BASE}/uv/tools" "${SHARED_BASE}/uv/python" "${SHARED_BASE}/bin"
+                echo -e "\033[1;36m🌍 [GLOBAL UV] Executando: uv tool ${sub} $* em ${SHARED_BASE}/uv/tools...\033[0m"
+                UV_TOOL_DIR="${SHARED_BASE}/uv/tools" \
+                UV_TOOL_BIN_DIR="${SHARED_BASE}/bin" \
+                UV_PYTHON_INSTALL_DIR="${SHARED_BASE}/uv/python" \
+                uv tool "${sub}" "$@"
+                ;;
+            *)
+                echo "Uso: dev-pkg global <npm|uv> <install|uninstall|upgrade> <pacote...>"
+                exit 1
+                ;;
+        esac
+        ;;
+    local)
+        mgr="${1:-}"
+        sub="${2:-install}"
+        shift 2 || true
+        case "${mgr}" in
+            npm)
+                mkdir -p "${LOCAL_BASE}/npm-global"
+                echo -e "\033[1;33m📦 [LOCAL NPM - ${ENV_LABEL}] Executando: npm ${sub} -g $* em ${LOCAL_BASE}/npm-global...\033[0m"
+                NPM_CONFIG_PREFIX="${LOCAL_BASE}/npm-global" npm "${sub}" -g "$@"
+                ;;
+            uv)
+                mkdir -p "/home/vscode/.local/bin"
+                echo -e "\033[1;33m📦 [LOCAL UV - ${ENV_LABEL}] Executando: uv tool ${sub} $* em /home/vscode/.local...\033[0m"
+                UV_TOOL_DIR="/home/vscode/.local/share/uv/tools" \
+                UV_TOOL_BIN_DIR="/home/vscode/.local/bin" \
+                UV_PYTHON_INSTALL_DIR="/home/vscode/.local/share/uv/python" \
+                uv tool "${sub}" "$@"
+                ;;
+            *)
+                echo "Uso: dev-pkg local <npm|uv> <install|uninstall|upgrade> <pacote...>"
+                exit 1
+                ;;
+        esac
+        ;;
+    node)
+        ver="${1:-}"
+        if [ -z "${ver}" ]; then
+            echo "Uso: dev-pkg node <versao|lts|latest|reset>"
+            echo "Exemplos: dev-pkg node 20  |  dev-pkg node 18  |  dev-pkg node reset"
+            exit 1
+        fi
+        if [ "${ver}" = "reset" ]; then
+            rm -rf "${LOCAL_BASE}/n"
+            mkdir -p "${LOCAL_BASE}/n/bin"
+            echo -e "\033[1;32m✔ Node.js deste container (${ENV_LABEL}) voltou ao padrão da imagem ($(/usr/bin/node -v))!\033[0m"
+            exit 0
+        fi
+        if ! command -v n >/dev/null 2>&1; then
+            echo -e "\033[1;36mInstalando gerenciador 'n'...\033[0m"
+            NPM_CONFIG_PREFIX="${SHARED_BASE}/npm-global" npm install -g n
+        fi
+        mkdir -p "${LOCAL_BASE}/n"
+        echo -e "\033[1;36m📦 Instalando/Ativando Node.js [${ver}] exclusivamente para o container [${ENV_LABEL}]...\033[0m"
+        N_PREFIX="${LOCAL_BASE}/n" n "${ver}"
+        echo -e "\033[1;32m✔ Node.js ativo em [${ENV_LABEL}]: $(PATH="${LOCAL_BASE}/n/bin:${PATH}" node -v)\033[0m"
+        ;;
+    python)
+        ver="${1:-}"
+        if [ -z "${ver}" ]; then
+            echo "Uso: dev-pkg python <versao>"
+            echo "Exemplo: dev-pkg python 3.12"
+            uv python list
+            exit 1
+        fi
+        echo -e "\033[1;36m🐍 Instalando Python [${ver}] via uv neste ambiente [${ENV_LABEL}]...\033[0m"
+        UV_PYTHON_INSTALL_DIR="/home/vscode/.local/share/uv/python" uv python install "${ver}"
+        echo -e "\033[1;32m✔ Python ${ver} instalado! Para criar uma venv com ele em um projeto, rode:\033[0m"
+        echo "  uv venv --python ${ver}"
+        ;;
+    sync-skills|skills)
+        sync_global_skills
+        ;;
+    *)
+        show_status
+        ;;
+esac

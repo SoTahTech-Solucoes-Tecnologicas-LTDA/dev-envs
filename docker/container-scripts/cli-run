@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "${DEV_COMMON:-/usr/local/lib/dev-envs/common.sh}"
+cli="$(dev_cli "${1:-}")"
+profile="${2:-}"
+dev_name "$profile"
+if [ ! -d "${VAULT_ROOT}/${cli}/${profile}" ]; then
+    echo "Perfil ausente; crie com cli-profile add ${cli} ${profile}." >&2
+    exit 1
+fi
+shift 2
+dev_profile_context "$cli" "$profile"
+if [ $# -eq 0 ]; then
+    exec "$cli"
+fi
+exec "$@"

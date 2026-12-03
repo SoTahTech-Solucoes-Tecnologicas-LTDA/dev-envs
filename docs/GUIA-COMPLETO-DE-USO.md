@@ -1,0 +1,138 @@
+# Guia completo de uso
+
+## 1. Instalar e personalizar
+
+Clone em uma pasta de sua escolha, geralmente `~/dev-envs`. O projeto precisa de Bash, Python 3.10+, Git e Docker Engine/Compose no Linux. O usuário precisa conseguir executar `docker info`. Não execute o setup com `sudo`: arquivos e imagem devem pertencer ao seu usuário.
+
+```bash
+./setup.sh --start
+```
+
+O assistente cria um ou mais ambientes. O nome deve começar com letra minúscula e conter apenas letras minúsculas, números e hífens, até 40 caracteres. Cada ambiente recebe inicialmente um perfil com o mesmo nome para cada CLI. Você pode mudar essa associação depois.
+
+`--start` inicia os containers. Sem essa opção, o setup prepara os arquivos e constrói a imagem. `--no-build` prepara somente os arquivos. `--install-alias` instala explicitamente os atalhos Bash; sem essa opção, nenhum arquivo do shell do host é editado.
+
+Para automatizar, copie `config.example.json` para `config.local.json`, edite e use `./setup.sh --config config.local.json --start`. Os nomes/e-mails são opcionais e ficam apenas no cofre local. Repetir o setup não sobrescreve definições existentes. Use `dev-ctl identity PERFIL "Nome" "email"` para atualizar a identidade Git.
+
+## 2. Ambientes e contas são independentes
+
+Um ambiente determina onde seus projetos e processos executam. Um perfil determina qual conta uma CLI usa. Você pode ter três ambientes usando uma mesma conta Codex e contas GitHub diferentes.
+
+```bash
+./bin/dev-ctl new-env cliente
+./bin/dev-ctl new-env laboratorio cliente
+./bin/dev-ctl profile add codex pesquisa
+./bin/dev-ctl login codex pesquisa
+./bin/dev-ctl switch laboratorio codex pesquisa
+```
+
+O segundo ambiente herda a associação atual dos perfis, sem copiar os tokens. A herança não monta os projetos do outro ambiente. `new-env` sem base cria perfis próprios. A existência de uma pasta de perfil não significa que o login está válido.
+
+Para autenticar, use `dev-ctl login CLI PERFIL`. Ele abre um container temporário com rede do host para os callbacks OAuth, monta somente o cofre desta instalação e não acessa seus projetos. `cli-login` funciona também dentro de um ambiente; Codex usa autenticação por dispositivo nesse caso. Autentique manualmente na conta desejada. Logins e renovações continuam sujeitos às regras de cada provedor.
+
+## 3. Três formas de selecionar contas
+
+- `cli-run codex pesquisa codex login status`: contexto de um comando, sem mudar o terminal ou o padrão.
+- `use-cli codex pesquisa`: contexto da aba Bash atual; `use-cli reset` volta aos padrões.
+- `switch-cli codex pesquisa`: padrão persistente do container. No host, use `dev-ctl switch laboratorio codex pesquisa`.
+
+A troca persistente altera os links do diretório pessoal e o estado em `vault/_state`. Novos processos usam essa seleção; CLIs e extensões já abertas podem ter credenciais em memória e precisam ser reabertas/recarregadas. `use-cli` prevalece sobre o padrão enquanto seu override estiver ativo. Não altere uma mesma conta simultaneamente em sessões de login diferentes: tokens OAuth podem ser rotacionados pelo provedor.
+
+O controlador lê JSON e o arquivo de estado como dados. Esses arquivos não executam comandos shell. `dev-ctl status --json` oferece descoberta estruturada e não cria pastas nem importa contas.
+
+## 4. Git e GitHub
+
+Cada perfil `gh` possui seu `.gitconfig` e a autenticação do GitHub CLI:
+
+```bash
+./bin/dev-ctl login gh trabalho
+./bin/dev-ctl identity trabalho "Seu Nome" "voce@empresa.example"
+./bin/dev-ctl run trabalho git clone https://github.com/organizacao/repositorio.git
+```
+
+HTTPS é o caminho inicial: o Git usa o helper do `gh` selecionado. O token do GitHub CLI é gravado no cofre, com permissões restritas do usuário. O projeto não configura confiança irrestrita em todos os repositórios com `safe.directory=*`.
+
+SSH é opcional. Copie explicitamente uma chave **dedicada** que você já cadastrou na conta correspondente:
+
+```bash
+./bin/dev-ctl ssh-key trabalho ~/.ssh/id_ed25519_trabalho
+```
+
+Ela será armazenada como `vault/ssh/trabalho/id_ed25519`; o arquivo `.pub`, se existir, também será copiado. O nome de armazenamento é fixo, mas o conteúdo da chave não é convertido. A instalação não monta nem importa toda a pasta `~/.ssh`. O cliente SSH seleciona a chave do perfil, ignora o agente e não usa outras chaves do host como alternativa. A primeira conexão exige verificar a chave do servidor. Chaves com senha continuam exigindo desbloqueio interativo; este projeto não encaminha seu agente SSH.
+
+Configuração local de um repositório (`.git/config`) pode prevalecer sobre a identidade global. Confira `git config --show-origin user.email` antes de commits importantes. A mesma regra de precedência se aplica quando você executa fora do Docker.
+
+## 5. Projetos e pastas externas
+
+Os arquivos em `workspaces/trabalho` correspondem diretamente a `/workspace` no container. Você pode editá-los pelo gerenciador de arquivos do computador ou pelo editor conectado. Não há cópia intermediária.
+
+```bash
+./bin/dev-ctl enter trabalho meu-app
+./bin/dev-ctl code trabalho meu-app
+```
+
+Se o nome de projeto ainda não existir, a pasta será criada no workspace. Para trabalhar em uma pasta existente fora dele:
+
+```bash
+./bin/dev-ctl mount trabalho ~/projetos/app app
+cd ~/projetos/app
+/caminho/do/dev-envs/bin/dev-ctl code trabalho .
+```
+
+A montagem será persistida em `envs/trabalho/config.json`, aparece em `/ext/app` e será aplicada também ao daemon Docker do ambiente. Espaços e caracteres `$` no caminho são preservados. O caminho passado ao editor pode ser `.` em uma pasta montada, um caminho absoluto ou `/ext/app/subpasta`. Se a pasta externa não estiver montada, o comando explica como montá-la.
+
+`unmount trabalho app` remove a montagem sem apagar os arquivos. Aplicar ou remover montagens pode recriar os containers e desconectar sessões abertas; salve seu trabalho antes. Evite montar uma pasta maior do que o projeto precisa. Todos os ambientes veem `workspaces/_transfer` como `/transfer`; use essa pasta apenas para dados que deseja compartilhar.
+
+## 6. VS Code
+
+Instale VS Code e Dev Containers no host. `dev-ctl code trabalho` conecta ao container e abre o workspace. O VS Code Server é instalado pela extensão na primeira conexão. Um processo em segundo plano instala as extensões `openai.chatgpt` e `anthropic.claude-code`; a primeira execução precisa de rede.
+
+Use `dev-extensions` dentro do container para reparar a instalação e **Developer: Reload Window** no editor para recarregar. O log fica em `vault/_local/trabalho/vscode-extensions.log`. A pasta de extensões é compartilhada, enquanto o estado do servidor é por ambiente. O login das extensões pode ter particularidades próprias; valide a conta exibida na interface antes de usá-las.
+
+## 7. Pacotes, runtimes e skills
+
+O host só precisa das dependências do controlador. Node, Python e CLIs de desenvolvimento ficam na imagem.
+
+```bash
+./bin/dev-pkg status
+./bin/dev-pkg global npm install typescript
+./bin/dev-pkg global uv install ruff
+./bin/dev-pkg trabalho local npm install eslint
+./bin/dev-pkg trabalho local uv install black
+./bin/dev-pkg trabalho node lts
+./bin/dev-pkg trabalho node reset
+./bin/dev-pkg trabalho python 3.12
+```
+
+Global significa `vault/shared`, disponível em todos os ambientes desta instalação. Local significa `vault/_local/<ambiente>`, persistente e exclusivo daquele ambiente. O wrapper no host executa o gerenciador dentro de um container e pode iniciá-lo se necessário. O runtime Node local entra no PATH de novos shells/comandos. Python adicional é instalado pelo uv; escolha-o no projeto com `uv venv --python 3.12`.
+
+Pacotes `apt` instalados manualmente desaparecem ao recriar containers. Para persistir sua seleção, altere o Dockerfile e reconstrua. Binaries e runtimes do host não são copiados para o container; isso evita dependência da arquitetura e de caminhos da máquina anterior.
+
+Para compartilhar skills compatíveis, coloque cada pasta em `vault/shared/skills/<nome>` e execute `dev-pkg sync-skills`. A sincronização cria links para perfis Claude e Codex já existentes; a descoberta de skills ainda depende da versão de cada ferramenta. Plugins, MCPs e servidores adicionais são configurados pelo usuário em seus perfis. Nenhum servidor externo vem autenticado.
+
+## 8. Docker dentro do ambiente
+
+Cada ambiente tem um daemon DinD próprio. Execute dentro dele:
+
+```bash
+docker ps
+docker compose up -d
+```
+
+Imagens, containers, redes e volumes desse daemon não aparecem no Docker do host ou nos outros ambientes. `/workspace`, `/transfer` e `/ext` têm os mesmos caminhos no cliente e no daemon, permitindo bind mounts no Docker aninhado. Outros caminhos do container, como `/home/vscode`, não são montados automaticamente no daemon.
+
+Cada ambiente publica seis portas locais, mapeadas para `3000-3005`, e uma porta web para `8080`. Veja os números em `envs/<nome>/config.json`. Para uma aplicação acessível pelo computador:
+
+- Processo direto no ambiente: escute em `0.0.0.0:3000`.
+- Container aninhado: publique `3000:3000` no seu Compose e escute em `0.0.0.0` dentro dele.
+- No navegador do host, use `http://localhost:<port_start>`.
+
+As portas ficam vinculadas a `127.0.0.1` no host. Portas UDP e faixas adicionais exigem adaptar `compose_model()` no controlador. As portas livres são verificadas na criação, mas outra aplicação ainda pode ocupá-las antes da subida; nesse caso, mude a configuração e tente novamente.
+
+O Compose aloca a rede automaticamente. Se sua VPN/LAN conflitar, defina uma sub-rede livre no campo `subnet`, pare o ambiente e suba novamente. Nenhuma faixa é livre em todas as redes. O projeto não executa `docker network prune` no host.
+
+## 9. Atualizar e remover
+
+`dev-ctl update-cli all` atualiza uma vez a camada compartilhada, usada por todos os ambientes. `dev-ctl build --no-cache` reconstrói a imagem; um pacote já instalado em `vault/shared` pode prevalecer sobre a versão da imagem. Para fixar versões, ajuste o Dockerfile e também as instalações na camada compartilhada.
+
+`down` remove containers e rede, preservando volumes Docker e arquivos. `remove-env` pede confirmação, para o ambiente e remove sua definição; preserva workspace, perfis, ferramentas locais e volumes. A remoção definitiva de dados é manual e está descrita em [migração e publicação](MIGRACAO-E-PUBLICACAO.md).

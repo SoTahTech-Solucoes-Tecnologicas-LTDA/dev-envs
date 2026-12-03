@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "${DEV_COMMON:-/usr/local/lib/dev-envs/common.sh}"
+printf 'Ambiente: %s\n' "${ENV_NAME:-dev}"
+for cli in claude codex gemini gh; do
+    case "$cli" in
+        claude) active="${CLAUDE_CONFIG_DIR:-${DEV_HOME}/.claude}" ;;
+        codex) active="${CODEX_HOME:-${DEV_HOME}/.codex}" ;;
+        gemini) active="${GEMINI_CLI_HOME:-${DEV_HOME}/.gemini}" ;;
+        gh) active="${GH_CONFIG_DIR:-${DEV_HOME}/.config/gh}" ;;
+    esac
+    printf '\n%s ativo: %s\n' "$cli" "$(readlink -f "$active" || printf '%s' "$active")"
+    for path in "${VAULT_ROOT}/${cli}"/*; do
+        [ -d "$path" ] || continue
+        case "$cli" in
+            claude) auth="$path/.credentials.json" ;;
+            codex) auth="$path/auth.json" ;;
+            gemini) auth="$path/.gemini/oauth_creds.json" ;;
+            gh) auth="$path/hosts.yml" ;;
+        esac
+        state='sem arquivo de login'
+        [ ! -f "$auth" ] || state='arquivo de login presente (validade não verificada)'
+        printf '  %s: %s\n' "$(basename "$path")" "$state"
+    done
+done
