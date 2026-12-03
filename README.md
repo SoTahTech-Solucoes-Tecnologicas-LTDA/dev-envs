@@ -12,16 +12,17 @@ Requisitos no computador: **Linux, Bash, Python 3.10+, Git, Docker Engine e plug
 git clone <URL-DESTE-REPOSITORIO> ~/dev-envs
 cd ~/dev-envs
 ./setup.sh --start
+source ~/.bashrc
 ```
 
 O assistente pergunta os nomes dos ambientes e, opcionalmente, o nome/e-mail para commits. Cria os perfis vazios, ajusta UID/GID ao usuário atual, constrói a imagem e inicia os ambientes. Faça login somente nas ferramentas que você utilizar:
 
 ```bash
-./bin/dev-ctl login claude pessoal
-./bin/dev-ctl login codex pessoal
-./bin/dev-ctl login gemini pessoal
-./bin/dev-ctl login gh pessoal
-./bin/dev-ctl enter pessoal
+dev-ctl login claude pessoal
+dev-ctl login codex pessoal
+dev-ctl login gemini pessoal
+dev-ctl login gh pessoal
+dev-ctl enter pessoal
 ```
 
 A pasta pode ficar em qualquer caminho gravável, normalmente dentro de `~`, inclusive com espaços. Não depende do nome do usuário nem da distribuição Linux. O suporte validado inicialmente é Linux x86_64 com Docker Engine local; WSL2 com Engine no Linux é uma alternativa a validar. macOS, Windows nativo, Docker remoto e Docker rootless não são alvos validados desta versão.
@@ -48,31 +49,34 @@ Use `--no-build` para somente criar os arquivos, sem acessar Docker ou rede. Rep
 
 | Ação | No computador |
 | --- | --- |
-| Ver ambientes e perfis selecionados | `./bin/dev-ctl status` |
-| Subir/parar todos | `./bin/dev-ctl up all` / `./bin/dev-ctl down all` |
-| Terminal de um ambiente | `./bin/dev-ctl enter trabalho` |
-| VS Code no workspace | `./bin/dev-ctl code trabalho` |
-| Criar ambiente com contas próprias | `./bin/dev-ctl new-env cliente` |
-| Criar ambiente usando contas de outro | `./bin/dev-ctl new-env projeto trabalho` |
-| Criar outro perfil de conta | `./bin/dev-ctl profile add codex pesquisa` |
-| Selecionar perfil de forma persistente | `./bin/dev-ctl switch trabalho codex pesquisa` |
-| Montar pasta do computador | `./bin/dev-ctl mount trabalho ~/projetos/meu-app app` |
-| Abrir a pasta montada | `./bin/dev-ctl code trabalho /ext/app` |
-| Usar as contas no host | `./bin/with-env trabalho gh auth status` |
-| Ver todos os comandos | `./bin/dev-ctl help` |
+| Ver ambientes e perfis selecionados | `dev-ctl status` |
+| Subir/parar todos | `dev-ctl up all` / `dev-ctl down all` |
+| Terminal de um ambiente | `dev-ctl enter trabalho` |
+| VS Code no workspace | `dev-ctl code trabalho` |
+| Criar ambiente com contas próprias | `dev-ctl new-env cliente` |
+| Criar ambiente usando contas de outro | `dev-ctl new-env projeto trabalho` |
+| Criar outro perfil de conta | `dev-ctl profile add codex pesquisa` |
+| Selecionar perfil de forma persistente | `dev-ctl switch trabalho codex pesquisa` |
+| Montar pasta do computador | `dev-ctl mount trabalho ~/projetos/meu-app app` |
+| Abrir a pasta montada | `dev-ctl code trabalho /ext/app` |
+| Usar as contas no host | `with-env trabalho gh auth status` |
+| Ver todos os comandos | `dev-ctl help` |
 
 Dentro do container: `cli-status`, `cli-login`, `cli-run`, `switch-cli`, `use-cli`, `proj` e `dev-pkg`. A seleção persistente vale para novos processos; sessões de CLI já abertas precisam ser encerradas e reabertas.
 
-Atalhos são opcionais e só alteram seu Bash quando você pede:
+O setup instala os comandos automaticamente em `~/.local/bin`. Abra outro terminal ou execute `source ~/.bashrc`; depois use `dev-ctl`, `dev-<ambiente>`, `code-<ambiente>`, `dev-pkg`, `with-env` e os `cli-*` diretamente, de qualquer pasta.
 
 ```bash
-./bin/dev-ctl install-alias
-source ~/.bashrc
+dev-ctl default-env trabalho
+cli-status                         # Usa trabalho.
+cli-status --env pessoal            # Escolha para este comando.
 dev-trabalho
 code-trabalho
 ```
 
-O comando guarda uma cópia inicial em `~/.bashrc.dev-envs.bak`. Depois de criar/remover ambientes, execute `install-alias` novamente para atualizar os atalhos.
+`code-<nome>` e `dev-<nome>` identificam ambientes, que por sua vez selecionam os perfis de conta. Novos ambientes recebem seus comandos automaticamente. `dev-ctl install-commands` repara os links. Use `--no-commands` no setup se quiser preparar somente a instalação local, sem editar seu shell. A configuração anterior do Bash é salva em `~/.bashrc.dev-envs.bak`.
+
+Já usa a versão anterior? O [guia de migração sem apagar a origem](docs/MIGRAR-INSTALACAO-ANTIGA.md) mostra como conferir o plano e depois copiar suas contas e projetos.
 
 ## O que está incluído
 
@@ -97,6 +101,7 @@ Cada ambiente enxerga o cofre inteiro e a pasta de transferência. DinD usa um c
 - [Guia completo](docs/GUIA-COMPLETO-DE-USO.md)
 - [Arquitetura e segurança](docs/ARQUITETURA-E-SEGURANCA.md)
 - [Migração e publicação](docs/MIGRACAO-E-PUBLICACAO.md)
+- [Migrar a instalação anterior](docs/MIGRAR-INSTALACAO-ANTIGA.md)
 - [Como contribuir e testar](CONTRIBUTING.md)
 - [Resultados e limites da validação](docs/VALIDACAO.md)
 

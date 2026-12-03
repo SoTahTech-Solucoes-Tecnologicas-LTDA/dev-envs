@@ -86,6 +86,7 @@ COPY container-scripts/cli-update /usr/local/bin/cli-update
 COPY container-scripts/dev-extensions /usr/local/bin/dev-extensions
 COPY container-scripts/dev-pkg /usr/local/bin/dev-pkg
 COPY container-scripts/dev-bashrc.sh /etc/profile.d/dev-bashrc.sh
+COPY home-links.py /usr/local/lib/dev-envs/home-links.py
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 
 RUN chmod +x \

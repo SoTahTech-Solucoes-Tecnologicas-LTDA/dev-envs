@@ -24,7 +24,7 @@ class ContainerScripts(unittest.TestCase):
                         DEV_COMMON=str(SCRIPTS / 'dev-common.sh'), ENV_NAME='sample',
                         CLAUDE_PROFILE='account-a', CODEX_PROFILE='account-a',
                         GEMINI_PROFILE='account-a', GH_PROFILE='account-a',
-                        DEV_AUTO_EXTENSIONS='false',
+                        DEV_AUTO_EXTENSIONS='false', DEV_HOME_LINKS_SCRIPT=str(ROOT / 'docker/home-links.py'),
                         PATH=str(self.bin) + ':' + str(SCRIPTS) + ':' + os.environ['PATH'])
 
     def tearDown(self):

@@ -8,6 +8,15 @@ for cli in claude codex gemini gh; do
     dev_apply_profile "$cli" "${!key}"
 done
 dev_write_state
+if [ -n "${DEV_COMPAT_HOME:-}" ]; then
+    [[ "$DEV_COMPAT_HOME" =~ ^/home/[A-Za-z0-9_-]+$ ]] && [ "$DEV_COMPAT_HOME" != "$DEV_HOME" ] || {
+        echo 'Caminho de compatibilidade inválido.' >&2; exit 1;
+    }
+    if [ -e "$DEV_COMPAT_HOME" ] && [ ! -L "$DEV_COMPAT_HOME" ]; then
+        echo 'O caminho de compatibilidade já contém uma pasta real.' >&2; exit 1
+    fi
+    sudo ln -sfnT "$DEV_HOME" "$DEV_COMPAT_HOME"
+fi
 
 local_base="${VAULT_ROOT}/_local/${ENV_NAME}"
 mkdir -p "${local_base}/local/bin" "${local_base}/local/share/uv/tools" \
@@ -22,6 +31,7 @@ dev_link "${VAULT_ROOT}/shared/vscode-extensions" "${local_base}/vscode-server/e
 touch "${VAULT_ROOT}/_history/${ENV_NAME}/.bash_history"
 dev_link "${VAULT_ROOT}/_history/${ENV_NAME}/.bash_history" "${DEV_HOME}/.bash_history"
 # PATH is set in the image; shells also apply per-environment Node/npm/uv paths.
+python3 "${DEV_HOME_LINKS_SCRIPT:-/usr/local/lib/dev-envs/home-links.py}"
 dev-pkg sync-skills >/dev/null
 if [ "${DEV_AUTO_EXTENSIONS:-true}" = true ]; then
     dev-extensions --wait > "${local_base}/vscode-extensions.log" 2>&1 &

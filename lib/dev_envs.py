@@ -179,7 +179,8 @@ def compose_model(env):
         'volumes': projects + [bind(ROOT / 'vault', '/vault'),
             {'type': 'volume', 'source': 'docker-socket', 'target': '/run/dev-docker'}],
         'environment': {'DOCKER_HOST': 'unix:///run/dev-docker/docker.sock', 'ENV_NAME': env,
-            **{PROFILE_KEYS[k]: v for k, v in cfg['profiles'].items()}},
+            **{PROFILE_KEYS[k]: v for k, v in cfg['profiles'].items()},
+            **({'DEV_COMPAT_HOME': cfg['compat_home']} if cfg.get('compat_home') else {})},
         'tty': True, 'stdin_open': True,
     }
     daemon = {
@@ -292,6 +293,7 @@ def new_env(env, base=None, profiles=None, port_start=None, web_port=None):
         fail('Portas ocupadas. Escolha outra faixa com --port-start e --web-port.')
     atomic_json(ROOT / 'envs' / env / 'config.json', data)
     ensure_dirs()
+    refresh_commands()
     print(f'Ambiente {env} criado: localhost:{port_start}-{port_start + 5}, web:{web_port}.')
 
 
@@ -313,7 +315,8 @@ def setup(args):
     parser.add_argument('--namespace')
     parser.add_argument('--no-build', action='store_true', help='Somente preparar arquivos locais')
     parser.add_argument('--start', action='store_true')
-    parser.add_argument('--install-alias', action='store_true', help='Editar ~/.bashrc explicitamente')
+    parser.add_argument('--install-alias', action='store_true', help='Compatibilidade: os comandos agora são instalados por padrão')
+    parser.add_argument('--no-commands', action='store_true', help='Preparar sem instalar comandos no usuário')
     opts = parser.parse_args(args)
     if opts.no_build and opts.start:
         fail('--start e --no-build não podem ser usados juntos.')
@@ -358,8 +361,8 @@ def setup(args):
         profile = env_config(env)['profiles']['gh']
         identity(profile, opts.git_name or git_info.get('name'), opts.git_email or git_info.get('email'))
     ensure_dirs()
-    if opts.install_alias:
-        install_alias()
+    if not opts.no_commands:
+        install_commands()
     if not opts.no_build:
         build()
     if opts.start:
@@ -368,27 +371,124 @@ def setup(args):
     print('Configuração pronta. Veja ./bin/dev-ctl status e ./bin/dev-ctl help.')
 
 
-def install_alias():
-    path = Path.home() / '.bashrc'
-    start, end = '# >>> dev-envs >>>', '# <<< dev-envs <<<'
-    current = path.read_text() if path.exists() else ''
-    if current.count(start) != current.count(end) or current.count(start) > 1:
-        fail('Bloco dev-envs incompleto em ~/.bashrc; corrija antes de instalar atalhos.')
-    if start in current:
-        current = re.sub(re.escape(start) + r'.*?' + re.escape(end) + r'\n?', '', current, flags=re.S)
-    quoted = shlex.quote(str(ROOT / 'bin/dev-ctl'))
-    lines = [start, 'export PATH=' + shlex.quote(str(ROOT / 'bin')) + ':"$PATH"',
-             'alias dev-status=' + shlex.quote(quoted + ' status')]
+HOST_COMMANDS = ('dev-ctl', 'dev-status', 'dev-pkg', 'with-env', 'cli-status',
+                 'cli-login', 'cli-run', 'cli-profile', 'cli-update', 'switch-cli', 'dev-extensions')
+
+
+def selected_env(explicit=None):
+    env = explicit or os.environ.get('DEV_ENVS_ENV') or settings().get('default_env')
+    if not env:
+        env = next(iter(env_names()), None)
+    if not env:
+        fail('Crie um ambiente e selecione-o com dev-ctl default-env NOME.')
+    env_config(env)
+    return env
+
+
+def command_dispatch(invoked, args):
+    if invoked == 'dev-ctl':
+        return main(args)
+    if invoked == 'dev-status':
+        return main(['status', *args])
+    if invoked == 'dev-pkg':
+        return main(['pkg', *args])
+    if invoked == 'with-env':
+        return main(['with-env', *args])
+    if invoked.startswith('code-'):
+        return main(['code', invoked[5:], *args])
+    if invoked.startswith('dev-') and invoked not in HOST_COMMANDS:
+        return main(['env', invoked[4:], *args])
+    explicit = None
+    if args[:1] == ['--env']:
+        if len(args) < 2:
+            fail('Informe o ambiente depois de --env.')
+        explicit, args = args[1], args[2:]
+    env = selected_env(explicit)
+    if invoked == 'switch-cli':
+        return main(['switch', env, *args])
+    if invoked == 'cli-profile':
+        return main(['profile', *args])
+    if invoked == 'cli-update':
+        return main(['update-cli', *args])
+    if invoked == 'cli-login':
+        if not args:
+            fail('Uso: cli-login [--env AMBIENTE] CLI [PERFIL]')
+        cli = cli_name(args[0])
+        profile = args[1] if len(args) > 1 else active_profiles(env)[cli]
+        return main(['login', cli, profile])
+    if invoked in ('cli-status', 'cli-run', 'dev-extensions'):
+        return exec_container(env, [invoked, *args],
+                              interactive=invoked == 'cli-run' and sys.stdin.isatty() and sys.stdout.isatty())
+    fail('Comando desconhecido: ' + invoked)
+
+
+def install_commands():
+    """Install managed symlinks without replacing unrelated programs or shell text."""
+    home = Path.home()
+    bindir = home / '.local/bin'
+    registry = home / '.local/state/dev-envs/commands.json'
+    prior = json.loads(registry.read_text()) if registry.exists() else {}
+    old_commands = prior.get('commands', {})
+    launcher = ROOT / 'bin/dev-envs-command'
+    desired = [*HOST_COMMANDS]
     for env in env_names():
-        lines += ['alias dev-' + env + '=' + shlex.quote(quoted + ' env ' + env),
-                  'alias code-' + env + '=' + shlex.quote(quoted + ' code ' + env)]
-    lines += [end, '']
-    if path.exists():
-        backup = Path.home() / '.bashrc.dev-envs.bak'
+        desired += ['dev-' + env, 'code-' + env]
+    # Validate every collision before changing any links or shell configuration.
+    for command in desired:
+        path = bindir / command
+        if path.exists() or path.is_symlink():
+            managed = path.is_symlink() and (os.readlink(path) == str(launcher)
+                                            or old_commands.get(command) == os.readlink(path))
+            if not managed:
+                fail('Comando já existe e não pertence ao instalador: ' + str(path))
+    shell = home / '.bashrc'
+    current = shell.read_text() if shell.exists() else ''
+    pairs = [('# >>> dev-envs >>>', '# <<< dev-envs <<<'),
+             ('# >>> dev-ctl multi-cli environments >>>', '# <<< dev-ctl multi-cli environments <<<')]
+    for start, end in pairs:
+        if current.count(start) != current.count(end) or current.count(start) > 1:
+            fail('Bloco de atalhos incompleto em ~/.bashrc; corrija antes de instalar.')
+    # Save the pre-install shell exactly, including the former managed shortcuts.
+    if shell.exists():
+        backup = home / '.bashrc.dev-envs.bak'
         if not backup.exists():
-            shutil.copy2(path, backup)
-    path.write_text(current.rstrip() + '\n\n' + '\n'.join(lines))
-    print('Atalhos instalados. Execute: source ~/.bashrc')
+            shutil.copy2(shell, backup)
+    for start, end in pairs:
+        current = re.sub(re.escape(start) + r'.*?' + re.escape(end) + r'\n?', '', current, flags=re.S)
+    start, end = pairs[0]
+    lines = [start, 'export PATH=' + shlex.quote(str(bindir)) + ':"$PATH"',
+             '# Remove old managed aliases when this file is sourced in an existing terminal.']
+    lines += ['unalias ' + shlex.quote(command) + ' 2>/dev/null || true' for command in sorted(set(desired) | set(old_commands))]
+    lines += [end, '']
+    bindir.mkdir(parents=True, exist_ok=True)
+    for command in desired:
+        path = bindir / command
+        if path.is_symlink():
+            path.unlink()
+        path.symlink_to(launcher)
+    for command, target in old_commands.items():
+        path = bindir / command
+        if command not in desired and path.is_symlink() and os.readlink(path) == target:
+            path.unlink()
+    atomic_json(registry, {'root': str(ROOT), 'commands': {c: str(launcher) for c in desired}})
+    shell.write_text(current.rstrip() + '\n\n' + '\n'.join(lines))
+    common = settings()
+    common['commands_installed'] = True
+    if common.get('default_env') not in env_names():
+        common['default_env'] = next(iter(env_names()), None)
+    atomic_json(ROOT / '.dev-envs/settings.json', common)
+    print('Comandos instalados em ~/.local/bin. Abra outro terminal ou execute: source ~/.bashrc')
+
+
+def install_alias():
+    # Backwards-compatible spelling from the first public version.
+    return install_commands()
+
+
+def refresh_commands():
+    common = settings(required=False)
+    if common and common.get('commands_installed'):
+        install_commands()
 
 
 def switch(env, cli, profile):
@@ -654,6 +754,19 @@ def main(argv=None):
     os.umask(0o077)
     args = list(sys.argv[1:] if argv is None else argv)
     action = args.pop(0) if args else 'help'
+    if action == '__command__' and args:
+        return command_dispatch(args.pop(0), args)
+    if action == 'migrate-legacy':
+        from migration import migrate
+        return migrate(args, sys.modules[__name__])
+    if action == 'default-env':
+        if len(args) != 1:
+            fail('Uso: dev-ctl default-env AMBIENTE')
+        env_config(args[0])
+        common = settings(); common['default_env'] = args[0]
+        atomic_json(ROOT / '.dev-envs/settings.json', common)
+        print('Ambiente padrão dos cli-*: ' + args[0])
+        return
     if action in ('help', '--help', '-h'):
         print('''dev-ctl <comando> [argumentos]
   setup | init [opções]                Assistente; veja ./setup.sh --help
@@ -677,7 +790,9 @@ def main(argv=None):
   with-env AMBIENTE [COMANDO...]       Usar perfis no host (sem isolamento)
   pkg [AMBIENTE] COMANDO...           Pacotes globais/locais e runtimes
   update-cli [CLI|all]                Atualizar CLIs na camada compartilhada
-  install-alias                      Instalar atalhos em ~/.bashrc
+  install-commands                   Instalar/reparar comandos em ~/.local/bin
+  default-env AMBIENTE                Ambiente dos cli-* executados no host
+  migrate-legacy PASTA [opções]        Planejar ou copiar uma instalação anterior
   remove-env AMBIENTE                 Remover definição; preservar projetos e volumes
   backup [ARQUIVO]                    Backup privado (contém credenciais)
   restore ARQUIVO                     Restaurar em instalação vazia
@@ -692,8 +807,8 @@ def main(argv=None):
         return status('--json' in args)
     if action == 'build':
         return build(args)
-    if action == 'install-alias':
-        return install_alias()
+    if action in ('install-alias', 'install-commands'):
+        return install_commands()
     if action == 'new-env':
         parser = argparse.ArgumentParser()
         parser.add_argument('name'); parser.add_argument('base', nargs='?')
@@ -801,6 +916,7 @@ def main(argv=None):
         compose(env, 'down')
         shutil.rmtree(ROOT / 'envs' / env)
         (ROOT / 'vault/_state' / (env + '.env')).unlink(missing_ok=True)
+        refresh_commands()
         print('Definição removida. Volumes Docker preservados; veja docs para limpeza manual.')
         return
     fail('Comando ou argumentos inválidos. Use dev-ctl help.')

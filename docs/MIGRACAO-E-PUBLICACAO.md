@@ -18,6 +18,8 @@ Para começar do zero, basta clonar o repositório e executar o setup. Não copi
 
 A versão pública não inclui documentação de planejamento particular nem propostas de aplicações ainda não implementadas. Seu escopo é a instalação e o gerenciamento dos ambientes de desenvolvimento.
 
+Para copiar a instalação antiga com arquivos `.env` e Compose, veja [Migrar a instalação anterior](MIGRAR-INSTALACAO-ANTIGA.md). O procedimento abaixo é para backups gerados pela versão nova.
+
 ## Levar suas contas para outro computador
 
 No computador antigo:
@@ -75,4 +77,4 @@ Não publique um backup privado, mesmo criptografado, junto ao código público.
 
 Remova manualmente o workspace, o estado e as ferramentas locais somente depois de conferir o backup. Perfis podem ser compartilhados por outros ambientes: confira `status --json` antes de apagar qualquer pasta do cofre. O projeto não oferece remoção automática de perfis para evitar apagar contas em uso por outro ambiente.
 
-Para remover atalhos, apague o bloco entre `# >>> dev-envs >>>` e `# <<< dev-envs <<<` em `~/.bashrc` e abra outro terminal. A cópia `.bashrc.dev-envs.bak` registra o arquivo anterior à primeira instalação de atalhos.
+Os comandos são symlinks gerenciados em `~/.local/bin`; o registro fica em `~/.local/state/dev-envs/commands.json`. Para desativar o PATH no Bash, apague o bloco entre `# >>> dev-envs >>>` e `# <<< dev-envs <<<` em `~/.bashrc` e abra outro terminal. A cópia `.bashrc.dev-envs.bak` registra o arquivo anterior à primeira instalação de atalhos.

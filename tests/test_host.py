@@ -142,25 +142,50 @@ class HostTests(unittest.TestCase):
         self.new()
         cfg = app.env_config('pessoal'); cfg['profiles']['codex'] = 'custom'
         app.atomic_json(self.root / 'envs/pessoal/config.json', cfg)
-        app.setup(['--env', 'pessoal', '--no-build'])
+        app.setup(['--env', 'pessoal', '--no-build', '--no-commands'])
         self.assertEqual(app.env_config('pessoal')['profiles']['codex'], 'custom')
 
     def test_setup_without_environment_has_actionable_error(self):
         with patch('sys.stdin.isatty', return_value=False), self.assertRaises(ValueError):
-            app.setup(['--no-build'])
+            app.setup(['--no-build', '--no-commands'])
 
-    def test_aliases_support_spaces_and_are_idempotent(self):
+    def test_commands_support_spaces_are_automatic_and_preserve_shell(self):
         self.new()
         home = Path(self.temp.name) / 'home'; home.mkdir()
-        (home / '.bashrc').write_text('# Keep my existing setup\n')
+        old = '# Keep my existing setup\n# >>> dev-ctl multi-cli environments >>>\nalias dev-pessoal="old-command"\n# <<< dev-ctl multi-cli environments <<<\n'
+        (home / '.bashrc').write_text(old)
+        shutil.copytree(SOURCE / 'bin', self.root / 'bin')
+        shutil.copytree(SOURCE / 'lib', self.root / 'lib', ignore=shutil.ignore_patterns('__pycache__'))
         with patch.object(Path, 'home', return_value=home):
-            app.install_alias(); app.install_alias()
+            app.install_commands(); app.install_commands()
+            self.new('cliente')
         data = (home / '.bashrc').read_text()
         self.assertEqual(data.count('# >>> dev-envs >>>'), 1)
+        self.assertNotIn('old-command', data)
         self.assertIn('# Keep my existing setup', data)
-        check = subprocess.check_output(['bash', '-c', 'source "$1"; alias dev-pessoal', '_', str(home / '.bashrc')], text=True)
-        self.assertIn('repo with spaces', check)
-        self.assertTrue((home / '.bashrc.dev-envs.bak').is_file())
+        result = subprocess.check_output(['bash', '-c', 'source "$1"; dev-ctl status --json', '_', str(home / '.bashrc')], text=True)
+        self.assertEqual(json.loads(result)['root'], str(self.root))
+        self.assertEqual((home / '.bashrc.dev-envs.bak').read_text(), old)
+        for command in ('dev-ctl', 'code-pessoal', 'dev-pessoal', 'cli-status', 'cli-run', 'switch-cli', 'code-cliente'):
+            self.assertTrue((home / '.local/bin' / command).is_symlink(), command)
+
+    def test_installer_refuses_unmanaged_program_before_modifying_anything(self):
+        self.new()
+        home = Path(self.temp.name) / 'home'; (home / '.local/bin').mkdir(parents=True)
+        file = home / '.local/bin/dev-ctl'; file.write_text('My own program')
+        with patch.object(Path, 'home', return_value=home), self.assertRaises(ValueError):
+            app.install_commands()
+        self.assertEqual(file.read_text(), 'My own program')
+        self.assertFalse((home / '.bashrc').exists())
+
+    def test_host_cli_wrappers_use_default_env_and_allow_override(self):
+        self.new('one'); self.new('two')
+        with patch.object(app, 'exec_container') as run:
+            app.command_dispatch('cli-status', ['--env', 'two'])
+        self.assertEqual(run.call_args.args, ('two', ['cli-status']))
+        with patch.object(app, 'exec_container') as run:
+            app.command_dispatch('cli-run', ['codex', 'one', 'printf', '%s', 'literal arg'])
+        self.assertEqual(run.call_args.args, ('one', ['cli-run', 'codex', 'one', 'printf', '%s', 'literal arg']))
 
     def test_gitignore_covers_arbitrary_profiles_and_encrypted_backups(self):
         shutil.copyfile(SOURCE / '.gitignore', self.root / '.gitignore')

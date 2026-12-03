@@ -10,7 +10,7 @@ Clone em uma pasta de sua escolha, geralmente `~/dev-envs`. O projeto precisa de
 
 O assistente cria um ou mais ambientes. O nome deve começar com letra minúscula e conter apenas letras minúsculas, números e hífens, até 40 caracteres. Cada ambiente recebe inicialmente um perfil com o mesmo nome para cada CLI. Você pode mudar essa associação depois.
 
-`--start` inicia os containers. Sem essa opção, o setup prepara os arquivos e constrói a imagem. `--no-build` prepara somente os arquivos. `--install-alias` instala explicitamente os atalhos Bash; sem essa opção, nenhum arquivo do shell do host é editado.
+`--start` inicia os containers. Sem essa opção, o setup prepara os arquivos e constrói a imagem. `--no-build` prepara somente os arquivos. Os comandos são instalados automaticamente em `~/.local/bin`, com PATH no Bash e backup do `.bashrc`. Abra outro terminal ou execute `source ~/.bashrc` para ativá-los. `--no-commands` prepara a instalação sem alterar seu shell; `--install-alias` continua aceito por compatibilidade.
 
 Para automatizar, copie `config.example.json` para `config.local.json`, edite e use `./setup.sh --config config.local.json --start`. Os nomes/e-mails são opcionais e ficam apenas no cofre local. Repetir o setup não sobrescreve definições existentes. Use `dev-ctl identity PERFIL "Nome" "email"` para atualizar a identidade Git.
 
@@ -19,11 +19,11 @@ Para automatizar, copie `config.example.json` para `config.local.json`, edite e 
 Um ambiente determina onde seus projetos e processos executam. Um perfil determina qual conta uma CLI usa. Você pode ter três ambientes usando uma mesma conta Codex e contas GitHub diferentes.
 
 ```bash
-./bin/dev-ctl new-env cliente
-./bin/dev-ctl new-env laboratorio cliente
-./bin/dev-ctl profile add codex pesquisa
-./bin/dev-ctl login codex pesquisa
-./bin/dev-ctl switch laboratorio codex pesquisa
+dev-ctl new-env cliente
+dev-ctl new-env laboratorio cliente
+dev-ctl profile add codex pesquisa
+dev-ctl login codex pesquisa
+dev-ctl switch laboratorio codex pesquisa
 ```
 
 O segundo ambiente herda a associação atual dos perfis, sem copiar os tokens. A herança não monta os projetos do outro ambiente. `new-env` sem base cria perfis próprios. A existência de uma pasta de perfil não significa que o login está válido.
@@ -45,9 +45,9 @@ O controlador lê JSON e o arquivo de estado como dados. Esses arquivos não exe
 Cada perfil `gh` possui seu `.gitconfig` e a autenticação do GitHub CLI:
 
 ```bash
-./bin/dev-ctl login gh trabalho
-./bin/dev-ctl identity trabalho "Seu Nome" "voce@empresa.example"
-./bin/dev-ctl run trabalho git clone https://github.com/organizacao/repositorio.git
+dev-ctl login gh trabalho
+dev-ctl identity trabalho "Seu Nome" "voce@empresa.example"
+dev-ctl run trabalho git clone https://github.com/organizacao/repositorio.git
 ```
 
 HTTPS é o caminho inicial: o Git usa o helper do `gh` selecionado. O token do GitHub CLI é gravado no cofre, com permissões restritas do usuário. O projeto não configura confiança irrestrita em todos os repositórios com `safe.directory=*`.
@@ -55,7 +55,7 @@ HTTPS é o caminho inicial: o Git usa o helper do `gh` selecionado. O token do G
 SSH é opcional. Copie explicitamente uma chave **dedicada** que você já cadastrou na conta correspondente:
 
 ```bash
-./bin/dev-ctl ssh-key trabalho ~/.ssh/id_ed25519_trabalho
+dev-ctl ssh-key trabalho ~/.ssh/id_ed25519_trabalho
 ```
 
 Ela será armazenada como `vault/ssh/trabalho/id_ed25519`; o arquivo `.pub`, se existir, também será copiado. O nome de armazenamento é fixo, mas o conteúdo da chave não é convertido. A instalação não monta nem importa toda a pasta `~/.ssh`. O cliente SSH seleciona a chave do perfil, ignora o agente e não usa outras chaves do host como alternativa. A primeira conexão exige verificar a chave do servidor. Chaves com senha continuam exigindo desbloqueio interativo; este projeto não encaminha seu agente SSH.
@@ -67,14 +67,14 @@ Configuração local de um repositório (`.git/config`) pode prevalecer sobre a 
 Os arquivos em `workspaces/trabalho` correspondem diretamente a `/workspace` no container. Você pode editá-los pelo gerenciador de arquivos do computador ou pelo editor conectado. Não há cópia intermediária.
 
 ```bash
-./bin/dev-ctl enter trabalho meu-app
-./bin/dev-ctl code trabalho meu-app
+dev-ctl enter trabalho meu-app
+dev-ctl code trabalho meu-app
 ```
 
 Se o nome de projeto ainda não existir, a pasta será criada no workspace. Para trabalhar em uma pasta existente fora dele:
 
 ```bash
-./bin/dev-ctl mount trabalho ~/projetos/app app
+dev-ctl mount trabalho ~/projetos/app app
 cd ~/projetos/app
 /caminho/do/dev-envs/bin/dev-ctl code trabalho .
 ```
@@ -94,14 +94,14 @@ Use `dev-extensions` dentro do container para reparar a instalação e **Develop
 O host só precisa das dependências do controlador. Node, Python e CLIs de desenvolvimento ficam na imagem.
 
 ```bash
-./bin/dev-pkg status
-./bin/dev-pkg global npm install typescript
-./bin/dev-pkg global uv install ruff
-./bin/dev-pkg trabalho local npm install eslint
-./bin/dev-pkg trabalho local uv install black
-./bin/dev-pkg trabalho node lts
-./bin/dev-pkg trabalho node reset
-./bin/dev-pkg trabalho python 3.12
+dev-pkg status
+dev-pkg global npm install typescript
+dev-pkg global uv install ruff
+dev-pkg trabalho local npm install eslint
+dev-pkg trabalho local uv install black
+dev-pkg trabalho node lts
+dev-pkg trabalho node reset
+dev-pkg trabalho python 3.12
 ```
 
 Global significa `vault/shared`, disponível em todos os ambientes desta instalação. Local significa `vault/_local/<ambiente>`, persistente e exclusivo daquele ambiente. O wrapper no host executa o gerenciador dentro de um container e pode iniciá-lo se necessário. O runtime Node local entra no PATH de novos shells/comandos. Python adicional é instalado pelo uv; escolha-o no projeto com `uv venv --python 3.12`.
@@ -136,3 +136,11 @@ O Compose aloca a rede automaticamente. Se sua VPN/LAN conflitar, defina uma sub
 `dev-ctl update-cli all` atualiza uma vez a camada compartilhada, usada por todos os ambientes. `dev-ctl build --no-cache` reconstrói a imagem; um pacote já instalado em `vault/shared` pode prevalecer sobre a versão da imagem. Para fixar versões, ajuste o Dockerfile e também as instalações na camada compartilhada.
 
 `down` remove containers e rede, preservando volumes Docker e arquivos. `remove-env` pede confirmação, para o ambiente e remove sua definição; preserva workspace, perfis, ferramentas locais e volumes. A remoção definitiva de dados é manual e está descrita em [migração e publicação](MIGRACAO-E-PUBLICACAO.md).
+
+## 10. Comandos diretamente no host
+
+O setup instala `dev-ctl`, `dev-status`, `dev-pkg`, `with-env`, `cli-status`, `cli-login`, `cli-run`, `cli-profile`, `cli-update`, `switch-cli`, `dev-extensions`, `dev-<ambiente>` e `code-<ambiente>`. Os links resolvem a pasta real da instalação, inclusive quando ela contém espaços. Não substituem arquivos ou programas de terceiros.
+
+Os `cli-*` do host encaminham para o ambiente selecionado com `dev-ctl default-env NOME`; use `--env NOME` antes dos outros argumentos para escolher outro somente nessa chamada. `cli-login` continua usando o container temporário de autenticação. `use-cli` é uma função dentro do container e altera somente sua aba Bash; use `with-env` para um contexto no host.
+
+A criação e remoção de ambientes atualizam os comandos instalados. `dev-ctl install-commands` pode ser usado para reparo. A migração da estrutura antiga está no [guia específico](MIGRAR-INSTALACAO-ANTIGA.md).

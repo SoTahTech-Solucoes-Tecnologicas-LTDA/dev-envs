@@ -60,3 +60,9 @@ As chaves SSH são adicionadas explicitamente e separadas por perfil. O projeto 
 O Compose escolhe a rede por padrão; um campo `subnet` opcional permite adequar a implantação à LAN/VPN. Consulte a [documentação de redes Compose](https://docs.docker.com/compose/how-tos/networking/). Não existe uma faixa privada universalmente livre.
 
 O uv é incluído pela imagem oficial, conforme o [guia de integração do uv com Docker](https://docs.astral.sh/uv/guides/integration/docker/). Imagens e pacotes de terceiros são baixados durante o build. O Dockerfile permite fixar versões das CLIs; fixe também tags/digests se precisar reproduzir exatamente um build.
+
+## Comandos instalados e importação explícita
+
+O setup cria symlinks gerenciados em `~/.local/bin` e registra seus alvos em `~/.local/state/dev-envs/commands.json`. A instalação é por usuário, sem sudo; existe a opção `--no-commands`. O launcher resolve os links antes de localizar o controlador. Programas não gerenciados causam erro em vez de serem sobrescritos.
+
+O migrador antigo lê os modelos Compose como dados e só copia quando recebe `--apply`. Contas e projetos ficam nas pastas locais ignoradas pelo Git. A opção explícita `--stop-source` para os containers da origem sem removê-los. Montagens externas são compartilhadas; os dados dos daemons Docker não entram na cópia. Vínculos opcionais de ferramentas importadas ficam em `vault/shared/home-links.json`, limitados ao home do container e a origens dentro do cofre. O alias de home para compatibilidade é configurado apenas nas definições locais migradas.
