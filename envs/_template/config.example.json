@@ -3,7 +3,7 @@
   "profiles": {
     "claude": "cliente",
     "codex": "cliente",
-    "gemini": "cliente",
+    "agy": "cliente",
     "gh": "cliente"
   },
   "port_start": 3100,

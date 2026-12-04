@@ -31,7 +31,7 @@ use-cli() {
     if [ "$cli" = reset ]; then
         export CLAUDE_CONFIG_DIR="${DEV_HOME}/.claude" CODEX_HOME="${DEV_HOME}/.codex"
         export GH_CONFIG_DIR="${DEV_HOME}/.config/gh" GIT_CONFIG_GLOBAL="${DEV_HOME}/.gitconfig"
-        unset GEMINI_CLI_HOME
+        : # agy uses the persistent home link
         printf -v GIT_SSH_COMMAND 'ssh -F /dev/null -o IdentityAgent=none -o IdentitiesOnly=yes -i %q' "${DEV_HOME}/.ssh/id_ed25519"
         export GIT_SSH_COMMAND
         return
@@ -41,7 +41,7 @@ use-cli() {
         case "$cli" in
             claude) export CLAUDE_CONFIG_DIR="${DEV_HOME}/.claude" ;;
             codex) export CODEX_HOME="${DEV_HOME}/.codex" ;;
-            gemini) unset GEMINI_CLI_HOME ;;
+            agy) : ;; # agy uses the persistent home link
             gh)
                 export GH_CONFIG_DIR="${DEV_HOME}/.config/gh" GIT_CONFIG_GLOBAL="${DEV_HOME}/.gitconfig"
                 printf -v GIT_SSH_COMMAND 'ssh -F /dev/null -o IdentityAgent=none -o IdentitiesOnly=yes -i %q' "${DEV_HOME}/.ssh/id_ed25519"
@@ -69,15 +69,15 @@ proj() {
 _dev_prompt() {
     local cli path badge="${ENV_NAME}"
     # Follow links on every prompt, so persistent switches appear in new commands.
-    for cli in claude codex gemini gh; do
+    for cli in claude codex agy gh; do
         case "$cli" in
             claude) path="${CLAUDE_CONFIG_DIR}" ;;
             codex) path="${CODEX_HOME}" ;;
-            gemini) path="${GEMINI_CLI_HOME:-${DEV_HOME}/.gemini}" ;;
+            agy) path="${DEV_HOME}/.gemini" ;;
             gh) path="${GH_CONFIG_DIR}" ;;
         esac
         path="$(readlink -f "$path")"
-        [ "$cli" != gemini ] || path="${path%/.gemini}"
+        [ "$cli" != agy ] || path="${path%/.gemini}"
         badge+=" ${cli}:${path##*/}"
     done
     PS1="[${badge}] \w\$ "

@@ -1,6 +1,6 @@
 # dev-envs
 
-Ambientes de desenvolvimento em Docker com múltiplas contas de Claude Code, OpenAI Codex, Gemini CLI e GitHub CLI. Cada ambiente tem seu workspace, ferramentas locais, histórico de terminal e daemon Docker. Os perfis de contas podem ser exclusivos ou compartilhados entre ambientes.
+Ambientes de desenvolvimento em Docker com múltiplas contas de Claude Code, OpenAI Codex, Antigravity CLI e GitHub CLI. Cada ambiente tem seu workspace, ferramentas locais, histórico de terminal e daemon Docker. Os perfis de contas podem ser exclusivos ou compartilhados entre ambientes.
 
 Crie `pessoal`, `trabalho`, `cliente` ou os nomes que fizerem sentido. Nenhuma conta, chave SSH ou configuração de máquina acompanha o repositório.
 
@@ -20,7 +20,7 @@ O assistente pergunta os nomes dos ambientes e, opcionalmente, o nome/e-mail par
 ```bash
 dev-ctl login claude pessoal
 dev-ctl login codex pessoal
-dev-ctl login gemini pessoal
+dev-ctl login agy pessoal
 dev-ctl login gh pessoal
 dev-ctl enter pessoal
 ```
@@ -43,7 +43,9 @@ O arquivo local é ignorado pelo Git. Sem interação, também é possível conf
 ./setup.sh --env pessoal --env trabalho --git-name "Seu Nome" --git-email "voce@example.com" --start
 ```
 
-Use `--no-build` para somente criar os arquivos, sem acessar Docker ou rede. Repetir o setup preserva os ambientes existentes, suas customizações e contas. Para editar um ambiente existente, use os comandos de perfil/montagem ou seu `envs/<nome>/config.json`.
+Use `--no-build` para preparar os arquivos sem construir a imagem nem iniciar containers. O setup ainda instala os comandos do usuário e configura o Bash por padrão; em uma instalação nova, acrescente `--no-commands` para evitar essa etapa. `--no-build` não pode ser combinado com `--start`.
+
+Repetir o setup mantém as definições dos ambientes existentes e suas contas; novas opções de perfis, portas e identidade no arquivo inicial não atualizam esses ambientes. Para editar um ambiente existente, use os comandos de perfil/montagem ou seu `envs/<nome>/config.json`. Depois de editar portas ou montagens manualmente, execute `dev-ctl up NOME` para aplicar. A seleção persistida em `vault/_state` prevalece sobre os perfis do JSON: use `dev-ctl switch` para trocar a conta.
 
 ## Comandos do dia a dia
 
@@ -62,17 +64,21 @@ Use `--no-build` para somente criar os arquivos, sem acessar Docker ou rede. Rep
 | Usar as contas no host | `with-env trabalho gh auth status` |
 | Ver todos os comandos | `dev-ctl help` |
 
-Dentro do container: `cli-status`, `cli-login`, `cli-run`, `switch-cli`, `use-cli`, `proj` e `dev-pkg`. A seleção persistente vale para novos processos; sessões de CLI já abertas precisam ser encerradas e reabertas.
+Dentro do container: `cli-status`, `cli-login`, `cli-run`, `switch-cli`, `use-cli`, `proj` e `dev-pkg`. A seleção persistente vale para novos processos; sessões de CLI já abertas precisam ser encerradas e reabertas. O agy exige seleção persistente para trocar de conta; veja [suas particularidades](docs/ANTIGRAVITY.md).
+
+`enter` e `code` usam a pasta atual quando ela pertence ao workspace ou a uma montagem do ambiente; fora delas, abrem `/workspace`. Use `dev-ctl code trabalho --root` para abrir a raiz explicitamente. `dev-ctl run` executa comandos sem terminal interativo; para conversar com uma CLI, entre com `dev-ctl enter trabalho`.
 
 O setup instala os comandos automaticamente em `~/.local/bin`. Abra outro terminal ou execute `source ~/.bashrc`; depois use `dev-ctl`, `dev-<ambiente>`, `code-<ambiente>`, `dev-pkg`, `with-env` e os `cli-*` diretamente, de qualquer pasta.
 
 ```bash
 dev-ctl default-env trabalho
 cli-status                         # Usa trabalho.
-cli-status --env pessoal            # Escolha para este comando.
+cli-status --env pessoal            # Escolha para esta consulta.
 dev-trabalho
 code-trabalho
 ```
+
+`cli-status`, `cli-login`, `cli-run`, `switch-cli` e `dev-extensions` usam o ambiente selecionado. `cli-profile` gerencia os perfis do cofre; `cli-update` atualiza ferramentas compartilhadas, escolhendo automaticamente um ambiente para executar. `dev-pkg` tem seleção própria: informe o ambiente para operações locais.
 
 `code-<nome>` e `dev-<nome>` identificam ambientes, que por sua vez selecionam os perfis de conta. Novos ambientes recebem seus comandos automaticamente. `dev-ctl install-commands` repara os links. Use `--no-commands` no setup se quiser preparar somente a instalação local, sem editar seu shell. A configuração anterior do Bash é salva em `~/.bashrc.dev-envs.bak`.
 
@@ -81,13 +87,15 @@ Já usa a versão anterior? O [guia de migração sem apagar a origem](docs/MIGR
 ## O que está incluído
 
 - Node.js 22, npm, Python do Ubuntu, uv/uvx, Git, GitHub CLI, cliente Docker e Compose.
-- Claude Code, Codex e Gemini CLI instalados na imagem, sem logins prévios.
+- Claude Code, Codex e Antigravity CLI instalados na imagem, sem logins prévios.
 - Ferramentas globais em `vault/shared`; ferramentas locais por ambiente em `vault/_local`.
-- Integração com VS Code Server e instalação de extensões de Claude Code e Codex na primeira conexão.
+- Integração com VS Code Server e instalação automática das extensões de Claude Code e Codex quando o servidor fica disponível. A extensão do Antigravity não é instalada pelo projeto.
 - Pastas de projetos persistentes e uma pasta de transferência compartilhada.
 - Backups privados, criptografia opcional com `age` e exportação pública do código.
 
-Ferramentas adicionais e MCPs podem ser instalados por cada usuário; não são importados do computador automaticamente. As versões de CLI e a imagem uv seguem os canais configurados no Dockerfile, por padrão `latest`; para uma imagem reproduzível, fixe versões e digests antes de construir.
+Ferramentas adicionais e MCPs podem ser instalados por cada usuário; não são importados do computador automaticamente. Claude e Codex usam os argumentos `CLAUDE_VERSION` e `CODEX_VERSION` do build, por padrão `latest`; o agy usa o instalador nativo estável e a imagem uv usa `latest`. Para reproduzir uma imagem, fixe as versões e digests das bases e pacotes e também o artefato do agy: o Dockerfile atual não oferece um argumento de versão para esse instalador.
+
+Após alterar a imagem ou os scripts em `docker/`, use `dev-ctl build` e depois `dev-ctl up all`. Construir não substitui os containers em execução. As ferramentas persistidas no cofre podem prevalecer sobre as versões da imagem.
 
 ## Dados e limites do isolamento
 
@@ -97,6 +105,8 @@ Cada ambiente enxerga o cofre inteiro e a pasta de transferência. DinD usa um c
 
 ## Documentação e contribuição
 
+- [Antigravity CLI: contas, importação e atualização](docs/ANTIGRAVITY.md)
+- [n8n-agent: publicar versões, testar e atualizar](docs/N8N-AGENT-ATUALIZACAO.md)
 - [Guia rápido](GUIA-RAPIDO.md)
 - [Guia completo](docs/GUIA-COMPLETO-DE-USO.md)
 - [Arquitetura e segurança](docs/ARQUITETURA-E-SEGURANCA.md)

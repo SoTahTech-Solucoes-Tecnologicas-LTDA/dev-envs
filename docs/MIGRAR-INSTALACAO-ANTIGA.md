@@ -13,7 +13,7 @@ cd ~/dev-envs
 
 Sem `--apply`, o comando **somente mostra o plano**: ambientes, associação de perfis, workspaces, montagens externas e containers que pertencem à origem. Não copia credenciais, não instala atalhos e não para containers.
 
-O destino precisa estar sem ambientes configurados e sem contas ou projetos locais. Se você já executou o setup, use uma cópia nova do código; o migrador recusa sobrescrever sua instalação existente. Ele precisa de Docker Compose para interpretar os arquivos antigos, mas não executa os `.env` como scripts shell.
+O destino precisa estar sem ambientes configurados e sem contas ou projetos locais. A prévia pode ser consultada mesmo antes de limpar/preparar o destino; a recusa de sobrescrita acontece ao executar `--apply`. Se você já executou o setup, use uma cópia nova do código; o migrador recusa sobrescrever sua instalação existente. Ele precisa de Docker Compose para interpretar os arquivos antigos, mas não executa os `.env` como scripts shell.
 
 ## Executar quando estiver pronto
 
@@ -27,9 +27,9 @@ source ~/.bashrc
 
 `--stop-source` permite parar os containers antigos encontrados no plano, sem removê-los. Sem essa opção, a migração recusa copiar enquanto eles estiverem ativos. `--start` constrói a imagem e inicia os ambientes novos. Sem `--start`, você pode construir/iniciar depois com `dev-ctl build` e `dev-ctl up all`.
 
-A operação copia contas, configurações de CLIs, ferramentas, skills, extensões e os workspaces da origem. Os projetos dentro desses workspaces ficam independentes. Os perfis de contas são mantidos como dados locais, ignorados pelo Git.
+A operação copia contas, configurações de CLIs, ferramentas, skills, extensões e os workspaces da origem. Os projetos dentro desses workspaces ficam independentes. Os perfis de contas são mantidos como dados locais, ignorados pelo Git. Associações antigas de Gemini são lidas como `agy`, mas copiar os tokens do Gemini antigo não autentica o Antigravity: depois da migração, use `dev-ctl import-host agy PERFIL` ou `dev-ctl login agy PERFIL` e selecione o perfil. Veja [o guia do agy](ANTIGRAVITY.md).
 
-As portas são escolhidas novamente para evitar colisões, e os containers recebem o namespace da nova instalação. O migrador ajusta helpers Git, copia somente as chaves SSH referenciadas pelos perfis e configura os vínculos de ferramentas herdadas. Quando necessário, cria dentro do container um alias de caminho para o antigo home; isso preserva referências de configurações importadas sem fixar um nome de usuário no projeto público.
+As portas são escolhidas novamente para evitar colisões, e os containers recebem o namespace da nova instalação. O migrador ajusta helpers Git, copia somente as chaves SSH referenciadas pelos perfis e configura os vínculos de ferramentas herdadas. Quando o home do usuário que executa a migração tem o formato `/home/<usuário>`, configura um link de compatibilidade para ele dentro do container. Esse link ajuda a resolver caminhos da instalação anterior na mesma máquina, mas não adapta qualquer caminho absoluto nem garante que executáveis migrados sejam portáveis. Reinstale ferramentas com caminhos quebrados ou arquitetura incompatível.
 
 Pastas externas de `/ext` continuam apontando para as mesmas pastas reais do computador: são referências compartilhadas, não cópias. Workspaces personalizados fora de `workspaces/<ambiente>` precisam ser copiados/configurados separadamente; o migrador sinaliza esse caso antes de parar os containers.
 
@@ -41,6 +41,8 @@ Os arquivos e containers antigos permanecem disponíveis para voltar à instala�
 
 A instalação cria links em `~/.local/bin`, configura o PATH do Bash e guarda o `.bashrc` anterior em `~/.bashrc.dev-envs.bak`. O bloco antigo gerenciado pelo projeto é substituído; outras configurações do shell são preservadas. Nenhum programa existente fora do controle do instalador é sobrescrito.
 
+Nos exemplos abaixo, troque `pessoal` e `trabalho` pelos nomes que aparecerem no seu plano. O migrador escolhe `pessoal` como padrão quando esse ambiente existe; caso contrário, usa o primeiro descoberto. A opção `--default-env NOME` permite escolher outro.
+
 ```bash
 dev-ctl status
 dev-ctl default-env pessoal
@@ -50,13 +52,15 @@ code-pessoal
 cli-status
 cli-status --env trabalho
 cli-login codex
+dev-ctl profile add codex outro-perfil
+dev-ctl login codex outro-perfil
 cli-run codex outro-perfil codex login status
 switch-cli codex outro-perfil
 ```
 
-`dev-<nome>` e `code-<nome>` identificam **ambientes**; cada ambiente seleciona os perfis de suas CLIs. Os `cli-*` executados no host usam o ambiente padrão, ou o indicado por `--env NOME`. A variável `DEV_ENVS_ENV` também pode selecionar um ambiente para uma sessão. `dev-ctl default-env NOME` grava o padrão.
+`dev-<nome>` e `code-<nome>` identificam **ambientes**; cada ambiente seleciona os perfis de suas CLIs. `cli-status`, `cli-login`, `cli-run` e `switch-cli` executados no host usam o ambiente padrão, ou o indicado por `--env NOME`. `cli-profile` gerencia o cofre compartilhado e `cli-update` atualiza a camada global; essas operações não ficam restritas ao ambiente selecionado. A variável `DEV_ENVS_ENV` também pode selecionar um ambiente para uma sessão. `dev-ctl default-env NOME` grava o padrão.
 
-`use-cli` continua sendo uma função de shell dentro do container, porque precisa alterar a aba atual; um executável separado não consegue mudar as variáveis do shell pai. Para usar as contas no host diretamente, use `with-env AMBIENTE COMANDO`.
+`use-cli` continua sendo uma função de shell dentro do container, porque precisa alterar a aba atual; um executável separado não consegue mudar as variáveis do shell pai. Para usar as contas Claude, Codex e GitHub com ferramentas já instaladas no host, use `with-env AMBIENTE COMANDO`. Para o agy, entre no ambiente com `dev-ctl enter AMBIENTE` e execute `agy` ali; o terminal interativo não aceita a seleção de conta por `with-env`.
 
 Novos ambientes criados com `dev-ctl new-env` recebem seus atalhos automaticamente depois que a instalação de comandos foi ativada. Para reparar links e PATH:
 
@@ -65,7 +69,7 @@ dev-ctl install-commands
 source ~/.bashrc
 ```
 
-Em instalações sem alterações no usuário, use `setup.sh --no-commands` ou `migrate-legacy ... --no-commands`.
+Para preparar uma instalação nova sem instalar atalhos no usuário, use `setup.sh --no-commands` ou `migrate-legacy ... --no-commands`. Para adiar também o build no setup, combine com `--no-build`.
 
 ## Voltar temporariamente à instalação anterior
 

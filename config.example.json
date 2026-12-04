@@ -9,7 +9,7 @@
       "profiles": {
         "claude": "trabalho",
         "codex": "pesquisa",
-        "gemini": "trabalho",
+        "agy": "trabalho",
         "gh": "trabalho"
       },
       "git": { "name": "Seu Nome Profissional", "email": "voce@empresa.example" }

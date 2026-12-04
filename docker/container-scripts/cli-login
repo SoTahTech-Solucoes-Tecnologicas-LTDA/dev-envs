@@ -7,15 +7,15 @@ if [ -z "$profile" ]; then
     case "$cli" in
         claude) profile="$(basename "$(readlink -f "${CLAUDE_CONFIG_DIR:-${DEV_HOME}/.claude}")")" ;;
         codex) profile="$(basename "$(readlink -f "${CODEX_HOME:-${DEV_HOME}/.codex}")")" ;;
-        gemini)
-            profile="$(basename "${GEMINI_CLI_HOME:-$(dirname "$(readlink -f "${DEV_HOME}/.gemini")")}")"
+        agy)
+            profile="$(basename "$(dirname "$(readlink -f "${DEV_HOME}/.gemini")")")"
             ;;
         gh) profile="$(basename "$(readlink -f "${GH_CONFIG_DIR:-${DEV_HOME}/.config/gh}")")" ;;
     esac
 fi
 dev_name "$profile"
 dev_ensure_profile "$cli" "$profile"
-dev_profile_context "$cli" "$profile"
+[ "$cli" = agy ] || dev_profile_context "$cli" "$profile"
 echo "Login ${cli}: ${profile}"
 case "$cli" in
     claude) claude auth login; claude auth status ;;
@@ -23,9 +23,8 @@ case "$cli" in
         if [ "${HOST_NETWORK_LOGIN:-false}" = true ]; then codex login; else codex login --device-auth; fi
         codex login status
         ;;
-    gemini)
-        echo 'Autentique no Gemini e use /quit para sair.'
-        if [ "${HOST_NETWORK_LOGIN:-false}" = true ]; then gemini; else NO_BROWSER=true gemini; fi
+    agy)
+        AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy acp --gemini-dir "${VAULT_ROOT}/agy/${profile}/.gemini" --login
         ;;
     gh)
         echo 'O token ficará no cofre local, protegido pelas permissões do usuário.'

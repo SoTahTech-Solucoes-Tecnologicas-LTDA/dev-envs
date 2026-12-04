@@ -4,7 +4,7 @@ Esta pasta é criada automaticamente, sem credenciais prévias. Todo o conteúdo
 
 - `claude/<perfil>`: configuração e autenticação Claude Code.
 - `codex/<perfil>`: configuração e autenticação Codex.
-- `gemini/<perfil>/.gemini`: configuração e autenticação Gemini CLI.
+- `agy/<perfil>/.gemini`: configuração e autenticação Antigravity CLI.
 - `gh/<perfil>`: GitHub CLI e `.gitconfig` do perfil.
 - `ssh/<perfil>`: chave dedicada e arquivos SSH desse perfil.
 - `shared`: binários, pacotes e skills compartilhados.

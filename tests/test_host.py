@@ -46,7 +46,17 @@ class HostTests(unittest.TestCase):
         self.new('cliente-b', base='cliente-a')
         self.assertEqual(app.active_profiles('cliente-b')['codex'], 'pesquisa')
         self.assertEqual(app.active_profiles('cliente-b')['gh'], 'cliente-a')
-        self.assertTrue((self.root / 'vault/gemini/cliente-a/.gemini').is_dir())
+        self.assertTrue((self.root / 'vault/agy/cliente-a/.gemini').is_dir())
+
+    def test_legacy_google_association_is_read_as_agy_without_mutating_config(self):
+        self.new()
+        path = self.root / 'envs/pessoal/config.json'
+        config = json.loads(path.read_text())
+        config['profiles']['gemini'] = config['profiles'].pop('agy')
+        app.atomic_json(path, config)
+        (self.root / 'vault/_state/pessoal.env').write_text('GEMINI_PROFILE=old-profile\n')
+        self.assertEqual(app.active_profiles('pessoal')['agy'], 'old-profile')
+        self.assertIn('gemini', json.loads(path.read_text())['profiles'])
 
     def test_state_overrides_configuration_without_execution(self):
         self.new()

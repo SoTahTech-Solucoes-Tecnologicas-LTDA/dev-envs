@@ -6,8 +6,9 @@ Depois de executar `./setup.sh`, abra outro terminal ou rode `source ~/.bashrc`.
 # Primeira instalação: assistente, construção e inicialização.
 ./setup.sh --start
 
-# Só preparar arquivos; permite configurar antes de instalar Docker.
+# Preparar sem Docker; por padrão também instala os comandos no usuário.
 ./setup.sh --env pessoal --env trabalho --no-build
+# Em uma instalação nova, acrescente --no-commands para não configurar o Bash.
 
 # Construir/iniciar depois.
 dev-ctl build
@@ -20,9 +21,10 @@ dev-ctl profile add codex pesquisa
 dev-ctl login codex pesquisa
 dev-ctl switch trabalho codex pesquisa
 
-# Terminal e editor.
+# Terminal e editor (usam a pasta atual se estiver montada no ambiente).
 dev-ctl enter trabalho
 dev-ctl code trabalho
+dev-ctl code trabalho --root        # Força a raiz /workspace.
 
 # Pasta externa: a montagem permanece até unmount.
 dev-ctl mount trabalho ~/projetos/app app
@@ -48,6 +50,13 @@ dev-pkg trabalho python 3.12
 # CLI instalada no computador, usando as contas do cofre.
 with-env trabalho gh auth status
 
+# Atualizar CLIs compartilhadas. Instalações locais podem ter prioridade.
+dev-ctl update-cli all
+
+# Aplicar mudanças no Dockerfile ou nos scripts de docker/.
+dev-ctl build
+dev-ctl up all
+
 # Parar e voltar depois: dados preservados.
 dev-ctl down all
 dev-ctl up all
@@ -62,6 +71,7 @@ use-cli reset
 cli-run codex pesquisa codex login status  # Só este comando.
 switch-cli codex pesquisa          # Padrão persistente para novos processos.
 cli-login gh trabalho
+agy                               # Interativo, com a conta persistente selecionada.
 proj meu-projeto
 ```
 
@@ -73,6 +83,11 @@ dev-ctl backup               # Privado: contém credenciais; guarde fora do GitH
 dev-ctl vault-encrypt        # Privado e criptografado; requer age.
 ```
 
-O pacote privado não inclui projetos, pacotes instalados nem dados do Docker aninhado. Veja [migração](docs/MIGRACAO-E-PUBLICACAO.md).
+O pacote privado exclui os projetos de `workspaces/`, as camadas `vault/shared`, `vault/_local`, o histórico de Bash e os volumes Docker. Ele copia arquivos dos perfis com filtros; pode incluir skills, plugins, memórias e bancos `.db` desses perfis. Não é um backup completo da instalação. Veja [o conteúdo e os limites](docs/MIGRACAO-E-PUBLICACAO.md).
 
 Para selecionar o ambiente dos `cli-*` no host, use `dev-ctl default-env trabalho`. Para migrar a versão antiga sem apagá-la, siga [este guia](docs/MIGRAR-INSTALACAO-ANTIGA.md).
+
+## Ferramentas adicionais
+
+- [Antigravity CLI (agy): login e atualização](docs/ANTIGRAVITY.md).
+- [n8n-agent: publicar uma versão e atualizar os ambientes](docs/N8N-AGENT-ATUALIZACAO.md).

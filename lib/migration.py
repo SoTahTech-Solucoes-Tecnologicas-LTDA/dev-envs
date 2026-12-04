@@ -23,7 +23,13 @@ def discover(source, app):
             command += ['-f', str(override)]
         model = json.loads(app.execute([*command, 'config', '--format', 'json'], capture=True))
         dev = model['services']['dev']
-        profiles = {c: app.name(dev['environment'][app.PROFILE_KEYS[c]]) for c in app.CLIS}
+        environment = dev['environment']
+        profiles = {}
+        for cli in app.CLIS:
+            value = environment.get(app.PROFILE_KEYS[cli])
+            if value is None and cli == 'agy':
+                value = environment.get('GEMINI_PROFILE')
+            profiles[cli] = app.name(value)
         state = app.read_env(source / 'vault/_state' / (env + '.env'))
         profiles.update({c: state[k] for c, k in app.PROFILE_KEYS.items() if k in state})
         workspace = None; mounts = []

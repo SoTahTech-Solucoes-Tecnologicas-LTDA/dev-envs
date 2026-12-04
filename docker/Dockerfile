@@ -3,13 +3,12 @@ FROM ghcr.io/astral-sh/uv:latest AS uv
 
 FROM mcr.microsoft.com/devcontainers/base:ubuntu-24.04
 
-LABEL description="Ambiente Dev Isolado Multi-Conta (Claude Code, OpenAI Codex, Google Gemini CLI)"
+LABEL description="Ambiente Dev Isolado Multi-Conta (Claude Code, OpenAI Codex, Google Antigravity CLI)"
 
 ARG USER_UID=1000
 ARG USER_GID=1000
 ARG CLAUDE_VERSION=latest
 ARG CODEX_VERSION=latest
-ARG GEMINI_VERSION=latest
 # Match the actual host user, including machines whose UID is not 1000.
 RUN if [ "$(id -g vscode)" != "$USER_GID" ]; then \
         if getent group "$USER_GID" >/dev/null; then usermod -g "$USER_GID" vscode; \
@@ -61,12 +60,21 @@ ENV PATH="/usr/local/share/npm-global/bin:/home/vscode/.local/bin:${PATH}"
 RUN mkdir -p /usr/local/share/npm-global \
     && chown -R vscode:$(id -gn vscode) /usr/local/share/npm-global
 
-# 3. Instala os 3 CLIs oficiais como usuário vscode (UID/GID ajustados ao host)
+# 3. Instala os CLIs oficiais como usuário vscode (UID/GID ajustados ao host)
 USER vscode
 RUN npm install -g \
     "@anthropic-ai/claude-code@${CLAUDE_VERSION}" \
-    "@openai/codex@${CODEX_VERSION}" \
-    "@google/gemini-cli@${GEMINI_VERSION}"
+    "@openai/codex@${CODEX_VERSION}"
+
+# Native CLI installed outside ~/.local, which is mounted from the vault at runtime.
+RUN curl -fsSL https://antigravity.google/cli/install.sh -o /tmp/agy-install.sh \
+    && bash /tmp/agy-install.sh --dir /usr/local/share/npm-global/bin \
+    && rm /tmp/agy-install.sh
+
+# The native installer prepends its destination to both shell profiles. The
+# project manages PATH itself so shared updates must continue to take precedence.
+RUN sed -i '/^export PATH="\/usr\/local\/share\/npm-global\/bin:/d' \
+    /home/vscode/.bashrc /home/vscode/.profile
 
 COPY --from=uv /uv /uvx /usr/local/bin/
 
@@ -106,6 +114,8 @@ RUN chmod +x \
 
 # 5. Define variáveis padrão de diretórios de configuração (apontando para symlinks gerenciados)
 ENV PATH="/home/vscode/.local/bin:/vault/shared/bin:/vault/shared/npm-global/bin:/usr/local/share/npm-global/bin:${PATH}"
+ENV AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
+ENV AGY_CLI_DISABLE_AUTO_UPDATE=true
 ENV CLAUDE_CONFIG_DIR=/home/vscode/.claude
 ENV CODEX_HOME=/home/vscode/.codex
 ENV GH_CONFIG_DIR=/home/vscode/.config/gh

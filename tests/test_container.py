@@ -23,7 +23,7 @@ class ContainerScripts(unittest.TestCase):
         self.env = dict(os.environ, DEV_HOME=str(self.home), VAULT_ROOT=str(self.vault),
                         DEV_COMMON=str(SCRIPTS / 'dev-common.sh'), ENV_NAME='sample',
                         CLAUDE_PROFILE='account-a', CODEX_PROFILE='account-a',
-                        GEMINI_PROFILE='account-a', GH_PROFILE='account-a',
+                        AGY_PROFILE='account-a', GH_PROFILE='account-a',
                         DEV_AUTO_EXTENSIONS='false', DEV_HOME_LINKS_SCRIPT=str(ROOT / 'docker/home-links.py'),
                         PATH=str(self.bin) + ':' + str(SCRIPTS) + ':' + os.environ['PATH'])
 
@@ -59,6 +59,28 @@ class ContainerScripts(unittest.TestCase):
         result = self.run_script(SCRIPTS / 'cli-run', 'codex', 'account-a', 'bash', '-c',
                                  'test -z "${OPENAI_API_KEY:-}"; printf "%s|%s" "$CODEX_HOME" "$1"', '_', literal)
         self.assertEqual(result, str(self.vault / 'codex/account-a') + '|' + literal)
+
+    def test_agy_switch_persists_and_temporary_mismatch_is_rejected(self):
+        self.start()
+        self.run_script(SCRIPTS / 'cli-profile', 'add', 'agy', 'account-b')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.run_script(SCRIPTS / 'cli-run', 'agy', 'account-b', 'true')
+        self.run_script(SCRIPTS / 'switch-cli', 'agy', 'account-b')
+        self.start()
+        self.assertEqual((self.home / '.gemini').resolve(), self.vault / 'agy/account-b/.gemini')
+        self.env['GEMINI_API_KEY'] = 'sentinel'
+        self.run_script(SCRIPTS / 'cli-run', 'agy', 'account-b', 'bash', '-c',
+                        'test "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1; test -z "${GEMINI_API_KEY:-}"')
+        self.assertEqual((self.home / '.codex').resolve(), self.vault / 'codex/account-a')
+
+    def test_agy_login_passes_explicit_profile_without_switching_active_account(self):
+        self.start()
+        binary = self.bin / 'agy'
+        binary.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" "$@"\n')
+        binary.chmod(0o755)
+        result = self.run_script(SCRIPTS / 'cli-login', 'agy', 'account-b')
+        self.assertIn('1\nacp\n--gemini-dir\n' + str(self.vault / 'agy/account-b/.gemini') + '\n--login', result)
+        self.assertEqual((self.home / '.gemini').resolve(), self.vault / 'agy/account-a/.gemini')
 
     def test_state_cannot_execute_shell(self):
         self.start()

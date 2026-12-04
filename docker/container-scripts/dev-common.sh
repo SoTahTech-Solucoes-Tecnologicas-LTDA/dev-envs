@@ -13,9 +13,9 @@ dev_name() {
 
 dev_cli() {
     case "${1:-}" in
-        claude|codex|gemini|gh) printf '%s\n' "$1" ;;
+        claude|codex|agy|gh) printf '%s\n' "$1" ;;
         git|github) printf 'gh\n' ;;
-        *) echo 'CLI inválida: use claude, codex, gemini ou gh.' >&2; return 1 ;;
+        *) echo 'CLI inválida: use claude, codex, agy ou gh.' >&2; return 1 ;;
     esac
 }
 
@@ -24,8 +24,9 @@ dev_read_state() {
     [ -f "$file" ] || return 0
     while IFS='=' read -r key value || [ -n "$key" ]; do
         [ -n "$key" ] || continue
+        [ "$key" != GEMINI_PROFILE ] || key=AGY_PROFILE
         case "$key" in
-            CLAUDE_PROFILE|CODEX_PROFILE|GEMINI_PROFILE|GH_PROFILE)
+            CLAUDE_PROFILE|CODEX_PROFILE|AGY_PROFILE|GH_PROFILE)
                 dev_name "$value" || return 1
                 printf -v "$key" '%s' "$value"
                 ;;
@@ -39,10 +40,10 @@ dev_defaults() {
     dev_name "$ENV_NAME" || return 1
     CLAUDE_PROFILE="${CLAUDE_PROFILE:-main}"
     CODEX_PROFILE="${CODEX_PROFILE:-main}"
-    GEMINI_PROFILE="${GEMINI_PROFILE:-main}"
+    AGY_PROFILE="${AGY_PROFILE:-main}"
     GH_PROFILE="${GH_PROFILE:-main}"
     local profile
-    for profile in "$CLAUDE_PROFILE" "$CODEX_PROFILE" "$GEMINI_PROFILE" "$GH_PROFILE"; do
+    for profile in "$CLAUDE_PROFILE" "$CODEX_PROFILE" "$AGY_PROFILE" "$GH_PROFILE"; do
         dev_name "$profile" || return 1
     done
 }
@@ -51,8 +52,8 @@ dev_write_state() {
     local file="${VAULT_ROOT}/_state/${ENV_NAME}.env" temp
     mkdir -p "${VAULT_ROOT}/_state"
     temp="$(mktemp "${file}.XXXXXX")"
-    printf 'CLAUDE_PROFILE=%s\nCODEX_PROFILE=%s\nGEMINI_PROFILE=%s\nGH_PROFILE=%s\n' \
-        "$CLAUDE_PROFILE" "$CODEX_PROFILE" "$GEMINI_PROFILE" "$GH_PROFILE" > "$temp"
+    printf 'CLAUDE_PROFILE=%s\nCODEX_PROFILE=%s\nAGY_PROFILE=%s\nGH_PROFILE=%s\n' \
+        "$CLAUDE_PROFILE" "$CODEX_PROFILE" "$AGY_PROFILE" "$GH_PROFILE" > "$temp"
     mv -f "$temp" "$file"
 }
 
@@ -73,8 +74,8 @@ dev_ensure_profile() {
     local cli="$1" profile="$2" file
     dev_cli "$cli" >/dev/null && dev_name "$profile" || return 1
     mkdir -p "${VAULT_ROOT}/${cli}/${profile}"
-    if [ "$cli" = gemini ]; then
-        mkdir -p "${VAULT_ROOT}/gemini/${profile}/.gemini"
+    if [ "$cli" = agy ]; then
+        mkdir -p "${VAULT_ROOT}/agy/${profile}/.gemini"
     elif [ "$cli" = gh ]; then
         file="${VAULT_ROOT}/gh/${profile}/.gitconfig"
         if [ ! -f "$file" ]; then
@@ -92,7 +93,7 @@ dev_apply_profile() {
     case "$cli" in
         claude) dev_link "${VAULT_ROOT}/claude/${profile}" "${DEV_HOME}/.claude" ;;
         codex) dev_link "${VAULT_ROOT}/codex/${profile}" "${DEV_HOME}/.codex" ;;
-        gemini) dev_link "${VAULT_ROOT}/gemini/${profile}/.gemini" "${DEV_HOME}/.gemini" ;;
+        agy) dev_link "${VAULT_ROOT}/agy/${profile}/.gemini" "${DEV_HOME}/.gemini" ;;
         gh)
             dev_link "${VAULT_ROOT}/gh/${profile}" "${DEV_HOME}/.config/gh"
             dev_link "${VAULT_ROOT}/gh/${profile}/.gitconfig" "${DEV_HOME}/.gitconfig"
@@ -108,7 +109,16 @@ dev_profile_context() {
     case "$cli" in
         claude) export CLAUDE_CONFIG_DIR="${VAULT_ROOT}/claude/${profile}"; unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN ;;
         codex) export CODEX_HOME="${VAULT_ROOT}/codex/${profile}"; unset OPENAI_API_KEY CODEX_API_KEY ;;
-        gemini) export GEMINI_CLI_HOME="${VAULT_ROOT}/gemini/${profile}"; unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_APPLICATION_CREDENTIALS ;;
+        agy)
+            # The native TUI resolves ~/.gemini; unlike ACP it has no directory flag.
+            # Refuse a temporary selection that the CLI would silently ignore.
+            if [ "$(readlink -f "${DEV_HOME}/.gemini")" != "${VAULT_ROOT}/agy/${profile}/.gemini" ]; then
+                echo 'Para trocar a conta agy, use switch-cli agy PERFIL e reabra o CLI.' >&2
+                return 1
+            fi
+            export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
+            unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_APPLICATION_CREDENTIALS
+            ;;
         gh)
             export GH_CONFIG_DIR="${VAULT_ROOT}/gh/${profile}"
             export GIT_CONFIG_GLOBAL="${VAULT_ROOT}/gh/${profile}/.gitconfig"

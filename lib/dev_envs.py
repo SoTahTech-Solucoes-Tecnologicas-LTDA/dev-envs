@@ -20,7 +20,7 @@ import tempfile
 from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
-CLIS = ('claude', 'codex', 'gemini', 'gh')
+CLIS = ('claude', 'codex', 'agy', 'gh')
 PROFILE_KEYS = {cli: cli.upper() + '_PROFILE' for cli in CLIS}
 PUBLIC_DIRS = ('bin', 'lib', 'docker', 'docs', 'tests', '.github')
 PUBLIC_FILES = ('README.md', 'GUIA-RAPIDO.md', 'CONTRIBUTING.md', 'LICENSE',
@@ -43,7 +43,7 @@ def name(value):
 def cli_name(value):
     value = {'git': 'gh', 'github': 'gh'}.get(value, value)
     if value not in CLIS:
-        fail('CLI inválida: use claude, codex, gemini ou gh.')
+        fail('CLI inválida: use claude, codex, agy ou gh.')
     return value
 
 
@@ -69,6 +69,7 @@ def read_env(path):
             if not line or line.startswith('#'):
                 continue
             key, separator, value = line.partition('=')
+            if key == 'GEMINI_PROFILE': key = 'AGY_PROFILE'  # Older installations
             if not separator or key not in PROFILE_KEYS.values():
                 fail('Estado inválido em ' + str(path))
             result[key] = name(value)
@@ -97,6 +98,9 @@ def env_config(env):
     if not path.exists():
         fail('Ambiente não encontrado: ' + env)
     data = json.loads(path.read_text())
+    profiles = data.get('profiles', {})
+    if 'gemini' in profiles:
+        profiles.setdefault('agy', profiles.pop('gemini'))
     validate_env(data)
     return data
 
@@ -106,7 +110,7 @@ def validate_env(data):
     for value in data['profiles'].values():
         name(value)
     if set(data['profiles']) != set(CLIS):
-        fail('Defina os quatro perfis: claude, codex, gemini e gh.')
+        fail('Defina os quatro perfis: claude, codex, agy e gh.')
     for key in ('port_start', 'web_port'):
         if type(data[key]) is not int or not 1024 <= data[key] <= 65530:
             fail('Porta inválida: ' + key)
@@ -135,7 +139,7 @@ def profile_dir(cli, profile):
 
 def ensure_profile(cli, profile):
     path = profile_dir(cli, profile)
-    (path / '.gemini' if cli == 'gemini' else path).mkdir(parents=True, exist_ok=True)
+    (path / '.gemini' if cli == 'agy' else path).mkdir(parents=True, exist_ok=True)
     if cli == 'gh':
         gitfile = path / '.gitconfig'
         if not gitfile.exists():
@@ -582,7 +586,11 @@ def unmount(env, target):
 
 
 def host_command(env, command):
+    if command and Path(command[0]).name == 'agy':
+        fail('Use dev-ctl run ' + env + ' agy para executar com o perfil do ambiente.')
     profiles = active_profiles(env)
+    if not command:
+        print('agy: execute com dev-ctl run ' + env + ' agy para selecionar a conta do ambiente.', file=sys.stderr)
     context = os.environ.copy()
     # Explicit environment overrides take precedence in provider CLIs; avoid silently
     # authenticating a different account through API keys or inherited SSH commands.
@@ -595,7 +603,6 @@ def host_command(env, command):
     context.update({
         'CLAUDE_CONFIG_DIR': str(profile_dir('claude', profiles['claude'])),
         'CODEX_HOME': str(profile_dir('codex', profiles['codex'])),
-        'GEMINI_CLI_HOME': str(profile_dir('gemini', profiles['gemini'])),
         'GH_CONFIG_DIR': str(profile_dir('gh', profiles['gh'])),
         'GIT_CONFIG_GLOBAL': str(profile_dir('gh', profiles['gh']) / '.gitconfig'),
     })
@@ -608,14 +615,15 @@ def host_command(env, command):
 
 def import_host(cli, profile):
     cli = cli_name(cli)
+    if cli == 'agy':
+        dest = ensure_profile(cli, profile) / '.gemini/antigravity-cli'
+        return execute(['uv', 'run', '--no-project', '--with', 'secretstorage', 'python',
+                        ROOT / 'lib/import_agy.py', dest])
     dest = ensure_profile(cli, profile)
     # Only the documented auth files, not histories, plugins, rules or project paths.
     paths = {'claude': ('.claude', ['.credentials.json']), 'codex': ('.codex', ['auth.json']),
-             'gemini': ('.gemini', ['oauth_creds.json', 'google_accounts.json']),
              'gh': ('.config/gh', ['hosts.yml'])}
     source_dir, files = paths[cli]
-    if cli == 'gemini':
-        dest /= '.gemini'
     for filename in files:
         if (Path.home() / source_dir / filename).is_file() and (dest / filename).exists():
             fail('Destino já existe; use login para renovar: ' + str(dest / filename))
@@ -780,7 +788,7 @@ def main(argv=None):
   unmount AMBIENTE APELIDO|PASTA       Remover montagem
   mounts [AMBIENTE]                    Listar montagens
   status [--json]                     Descoberta sem alterar arquivos
-  profile add CLI PERFIL              Criar perfil (claude|codex|gemini|gh)
+  profile add CLI PERFIL              Criar perfil (claude|codex|agy|gh)
   profile list                       Listar perfis
   switch AMBIENTE CLI PERFIL          Seleção persistente
   login CLI PERFIL                    Login em container temporário

@@ -3,7 +3,7 @@ set -euo pipefail
 source "${DEV_COMMON:-/usr/local/lib/dev-envs/common.sh}"
 dev_defaults
 dev_read_state "${VAULT_ROOT}/_state/${ENV_NAME}.env"
-for cli in claude codex gemini gh; do
+for cli in claude codex agy gh; do
     key="${cli^^}_PROFILE"
     dev_apply_profile "$cli" "${!key}"
 done

@@ -2,7 +2,7 @@
 
 ## Componentes
 
-`setup.sh` e os comandos de `bin/` são entradas Bash curtas. `lib/dev_envs.py` controla a instalação no host com a biblioteca padrão do Python. JSON é usado para configuração, nomes, caminhos, portas e perfis; não é necessário instalar dependências Python.
+`setup.sh` e os comandos de `bin/` são entradas Bash curtas. `lib/dev_envs.py` controla a instalação no host com a biblioteca padrão do Python. JSON é usado para configuração, nomes, caminhos, portas e perfis; o controlador principal não exige dependências Python adicionais. A importação opcional do keyring agy usa `uv` e `secretstorage`, conforme descrito adiante.
 
 Cada ambiente é um projeto Compose com dois serviços:
 
@@ -21,7 +21,9 @@ O build ajusta UID/GID do usuário `vscode` aos do usuário do host. Uma imagem 
 
 Os links de `/home/vscode/.claude`, `.codex`, `.gemini`, `.config/gh`, `.gitconfig` e `.ssh` apontam para os perfis selecionados no cofre. O entrypoint inicializa apenas os perfis configurados, respeitando seleções persistidas em `vault/_state/<ambiente>.env`.
 
-A seleção temporária usa variáveis de ambiente. A persistente atualiza links e estado; a escrita do estado usa arquivo temporário e substituição atômica. Dentro do container, `switch-cli` usa lock para serializar trocas. O estado aceita apenas as quatro associações conhecidas e nomes válidos, nunca comandos executáveis.
+A seleção temporária usa variáveis de ambiente. A persistente atualiza links e estado. Dentro do container, `switch-cli` usa lock para serializar trocas e grava o estado por arquivo temporário e substituição atômica. Com o container parado, `dev-ctl switch` escreve o arquivo de estado diretamente no host e atualiza o JSON de configuração. O estado aceita apenas as quatro associações conhecidas e nomes válidos, nunca comandos executáveis.
+
+O agy usa o link `.gemini` do perfil `vault/agy/<perfil>` e armazenamento nativo em arquivo (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`). Seu terminal interativo exige seleção persistente; overrides temporários de outro perfil são recusados. A importação explícita do agy pode ler somente a credencial correspondente no keyring Linux do host. Veja [os detalhes](ANTIGRAVITY.md).
 
 CLIs e extensões já abertas podem manter uma sessão em memória; uma mudança de link não encerra nem reautentica esses processos. Feche e reabra a ferramenta quando mudar de conta.
 
@@ -41,9 +43,9 @@ O usuário também precisa ter acesso ao daemon Docker do host para gerenciar os
 
 ## Credenciais e SSH
 
-Não há importação nem sincronização automática com o host. `import-host CLI PERFIL` copia apenas arquivos de autenticação conhecidos, quando solicitado, sem copiar plugins, memórias, instruções ou referências a projetos. Importações não sobrescrevem arquivos existentes. Credenciais guardadas exclusivamente no keyring do sistema podem não ser importáveis dessa forma; prefira novo login.
+Não há importação nem sincronização automática com o host. `import-host CLI PERFIL` copia somente as credenciais reconhecidas: Claude (`.credentials.json`), Codex (`auth.json`) e GitHub (`hosts.yml`) dos diretórios padrão do host; para agy, copia o token nativo ou lê a entrada específica do keyring Linux, com `uv` e a dependência opcional `secretstorage`. Não copia plugins, memórias, instruções ou referências a projetos. Importações não sobrescrevem arquivos existentes. Outros mecanismos de keyring e escopos não reconhecidos pelo importador podem exigir novo login.
 
-No host, `with-env` usa CLIs já instaladas e mantém o diretório atual. Ele remove overrides comuns de tokens/API keys para que não prevaleçam silenciosamente sobre os perfis escolhidos. Isso não oferece isolamento do sistema de arquivos nem garante o comportamento de toda configuração externa possível. Git local e configurações específicas de projeto ainda podem prevalecer.
+No host, `with-env` usa CLIs já instaladas e mantém o diretório atual. Para Claude, Codex e GitHub, ele remove overrides comuns de tokens/API keys para que não prevaleçam silenciosamente sobre os perfis escolhidos. O comando direto `with-env AMBIENTE agy` é recusado; um shell aberto por `with-env` também não seleciona o perfil agy do ambiente. Isso não oferece isolamento do sistema de arquivos nem garante o comportamento de toda configuração externa possível. Git local e configurações específicas de projeto ainda podem prevalecer.
 
 As chaves SSH são adicionadas explicitamente e separadas por perfil. O projeto não monta `~/.ssh` do host, não encaminha agente e não desabilita a verificação do servidor. O GitHub CLI usa armazenamento em arquivo dentro do cofre para portabilidade; isso é um segredo em disco, não um keyring criptografado. Permissões restritas e backups criptografados são importantes.
 
@@ -53,13 +55,13 @@ As chaves SSH são adicionadas explicitamente e separadas por perfil. O projeto 
 
 `export-kit` usa uma lista de pastas e arquivos públicos e exclui `.git`, ambientes reais, cofre, projetos e backups. Use-o para distribuir o código. Ainda revise suas próprias alterações de código/documentação antes de publicar: o comando não detecta todo segredo que uma pessoa possa ter colocado dentro de um arquivo fonte.
 
-`backup` contém credenciais e configurações; trata-se de um arquivo privado com permissão `600`. `vault-encrypt` usa `age` com senha e arquivo temporário em diretório privado. A restauração valida os caminhos, recusa links, travessia de diretórios, entradas repetidas e sobrescrita de arquivos existentes. Restaure somente backups seus e confiáveis em uma instalação vazia.
+`backup` copia arquivos dos perfis com filtros, incluindo credenciais, configurações e possivelmente memórias, plugins ou bancos `.db`; trata-se de um arquivo privado com permissão `600`. Ele exclui `vault/shared`, `vault/_local`, `vault/_history`, links simbólicos e determinados nomes de sessões/caches, além de não incluir workspaces nem volumes Docker. O filtro não elimina todo histórico nem todo banco SQLite. Veja [a tabela de inclusão e exclusão](MIGRACAO-E-PUBLICACAO.md). `vault-encrypt` usa `age` com senha e arquivo temporário em diretório privado. A restauração valida os caminhos, recusa links, travessia de diretórios, entradas repetidas e sobrescrita de arquivos existentes. Restaure somente backups seus e confiáveis em uma instalação vazia.
 
 ## Rede e referências
 
 O Compose escolhe a rede por padrão; um campo `subnet` opcional permite adequar a implantação à LAN/VPN. Consulte a [documentação de redes Compose](https://docs.docker.com/compose/how-tos/networking/). Não existe uma faixa privada universalmente livre.
 
-O uv é incluído pela imagem oficial, conforme o [guia de integração do uv com Docker](https://docs.astral.sh/uv/guides/integration/docker/). Imagens e pacotes de terceiros são baixados durante o build. O Dockerfile permite fixar versões das CLIs; fixe também tags/digests se precisar reproduzir exatamente um build.
+O uv é incluído pela imagem oficial, conforme o [guia de integração do uv com Docker](https://docs.astral.sh/uv/guides/integration/docker/). Imagens e pacotes de terceiros são baixados durante o build. O Dockerfile permite fixar versões npm de Claude e Codex pelos argumentos de build. O agy usa o instalador nativo estável, sem argumento de versão nesta implementação. Para reproduzir exatamente um build, fixe também o artefato do agy, as demais dependências e as tags/digests das imagens base.
 
 ## Comandos instalados e importação explícita
 

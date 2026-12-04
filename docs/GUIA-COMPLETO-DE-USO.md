@@ -10,9 +10,13 @@ Clone em uma pasta de sua escolha, geralmente `~/dev-envs`. O projeto precisa de
 
 O assistente cria um ou mais ambientes. O nome deve começar com letra minúscula e conter apenas letras minúsculas, números e hífens, até 40 caracteres. Cada ambiente recebe inicialmente um perfil com o mesmo nome para cada CLI. Você pode mudar essa associação depois.
 
-`--start` inicia os containers. Sem essa opção, o setup prepara os arquivos e constrói a imagem. `--no-build` prepara somente os arquivos. Os comandos são instalados automaticamente em `~/.local/bin`, com PATH no Bash e backup do `.bashrc`. Abra outro terminal ou execute `source ~/.bashrc` para ativá-los. `--no-commands` prepara a instalação sem alterar seu shell; `--install-alias` continua aceito por compatibilidade.
+`--start` inicia todos os ambientes configurados, inclusive os que já existiam. Sem essa opção, o setup prepara os arquivos e constrói a imagem. `--no-build` evita o build e não inicia containers; é incompatível com `--start`. A instalação dos comandos no usuário continua habilitada por padrão.
 
-Para automatizar, copie `config.example.json` para `config.local.json`, edite e use `./setup.sh --config config.local.json --start`. Os nomes/e-mails são opcionais e ficam apenas no cofre local. Repetir o setup não sobrescreve definições existentes. Use `dev-ctl identity PERFIL "Nome" "email"` para atualizar a identidade Git.
+Os comandos são instalados automaticamente em `~/.local/bin`, com PATH no Bash e backup do `.bashrc`. Abra outro terminal ou execute `source ~/.bashrc` para ativá-los. `--no-commands` evita a instalação final dos comandos; `--install-alias` continua aceito por compatibilidade.
+
+Em uma instalação que já habilitou comandos, a criação de novos ambientes pode atualizar os links e o bloco do Bash mesmo com `--no-commands`; essa opção não desinstala nem desativa a integração existente.
+
+Para automatizar, copie `config.example.json` para `config.local.json`, edite e use `./setup.sh --config config.local.json --start`. Os nomes/e-mails são opcionais; a identidade aplicada fica no perfil `gh` do cofre. O arquivo `config.local.json`, caso contenha esses dados, também é local e ignorado pelo Git. Repetir o setup não reaplica perfis, portas ou identidade do arquivo inicial a ambientes existentes. Ele pode reconstruir a imagem e reparar comandos, conforme as opções. Os nomes `all`, `default` e `help` são reservados para ambientes/perfis. Use `dev-ctl identity PERFIL "Nome" "email"` para atualizar a identidade Git.
 
 ## 2. Ambientes e contas são independentes
 
@@ -38,7 +42,11 @@ Para autenticar, use `dev-ctl login CLI PERFIL`. Ele abre um container temporár
 
 A troca persistente altera os links do diretório pessoal e o estado em `vault/_state`. Novos processos usam essa seleção; CLIs e extensões já abertas podem ter credenciais em memória e precisam ser reabertas/recarregadas. `use-cli` prevalece sobre o padrão enquanto seu override estiver ativo. Não altere uma mesma conta simultaneamente em sessões de login diferentes: tokens OAuth podem ser rotacionados pelo provedor.
 
-O controlador lê JSON e o arquivo de estado como dados. Esses arquivos não executam comandos shell. `dev-ctl status --json` oferece descoberta estruturada e não cria pastas nem importa contas.
+O padrão está registrado em `envs/<ambiente>/config.json` e pode ser sobrescrito pelo estado em `vault/_state/<ambiente>.env`. Uma edição manual no JSON não prevalece sobre um estado já salvo. `dev-ctl switch` mantém os dois registros coerentes; `switch-cli` dentro do container altera o link e o estado, sem editar o JSON do host.
+
+O controlador lê JSON e o arquivo de estado como dados. Esses arquivos não executam comandos shell. `dev-ctl status --json` oferece descoberta estruturada e não cria pastas nem importa contas. O campo `running` verifica se o container de desenvolvimento está em execução; não valida o daemon Docker aninhado, o login ou a disponibilidade dos modelos. `cli-status` aponta os perfis e a presença dos arquivos de login, sem verificar a validade das sessões.
+
+Para o **agy**, a troca de conta é persistente: use `dev-ctl switch AMBIENTE agy PERFIL` e reabra o CLI. A seleção temporária de outro perfil e `with-env AMBIENTE agy` não são suportadas pelo terminal interativo atual. Consulte [autenticação e importação do Antigravity](ANTIGRAVITY.md).
 
 ## 4. Git e GitHub
 
@@ -66,6 +74,8 @@ Configuração local de um repositório (`.git/config`) pode prevalecer sobre a 
 
 Os arquivos em `workspaces/trabalho` correspondem diretamente a `/workspace` no container. Você pode editá-los pelo gerenciador de arquivos do computador ou pelo editor conectado. Não há cópia intermediária.
 
+Sem um caminho explícito, `enter` e `code` tentam abrir o diretório atual do host quando ele pertence ao workspace, a `/transfer` ou a uma montagem do ambiente. Fora dessas pastas, abrem `/workspace`. Use `dev-ctl code trabalho --root` para forçar a raiz. Um caminho externo explícito que não esteja montado causa erro.
+
 ```bash
 dev-ctl enter trabalho meu-app
 dev-ctl code trabalho meu-app
@@ -85,9 +95,9 @@ A montagem será persistida em `envs/trabalho/config.json`, aparece em `/ext/app
 
 ## 6. VS Code
 
-Instale VS Code e Dev Containers no host. `dev-ctl code trabalho` conecta ao container e abre o workspace. O VS Code Server é instalado pela extensão na primeira conexão. Um processo em segundo plano instala as extensões `openai.chatgpt` e `anthropic.claude-code`; a primeira execução precisa de rede.
+Instale VS Code e Dev Containers no host. `dev-ctl code trabalho` conecta ao container e abre a pasta resolvida conforme a seção de projetos, com `/workspace` como alternativa. O VS Code Server é instalado pela extensão na primeira conexão. Um processo em segundo plano instala as extensões `openai.chatgpt` e `anthropic.claude-code`; a primeira execução precisa de rede.
 
-Use `dev-extensions` dentro do container para reparar a instalação e **Developer: Reload Window** no editor para recarregar. O log fica em `vault/_local/trabalho/vscode-extensions.log`. A pasta de extensões é compartilhada, enquanto o estado do servidor é por ambiente. O login das extensões pode ter particularidades próprias; valide a conta exibida na interface antes de usá-las.
+Use `dev-extensions` dentro do container para reparar a instalação e **Developer: Reload Window** no editor para recarregar. O log fica em `vault/_local/trabalho/vscode-extensions.log`. A pasta de extensões é compartilhada, enquanto o estado do servidor é por ambiente. O projeto instala somente as extensões Claude Code e Codex; a extensão do Antigravity deve ser instalada separadamente, se desejada. `DEV_AUTO_EXTENSIONS=false` no ambiente do container desativa a instalação automática. O login das extensões pode ter particularidades próprias; valide a conta exibida na interface antes de usá-las.
 
 ## 7. Pacotes, runtimes e skills
 
@@ -104,11 +114,15 @@ dev-pkg trabalho node reset
 dev-pkg trabalho python 3.12
 ```
 
-Global significa `vault/shared`, disponível em todos os ambientes desta instalação. Local significa `vault/_local/<ambiente>`, persistente e exclusivo daquele ambiente. O wrapper no host executa o gerenciador dentro de um container e pode iniciá-lo se necessário. O runtime Node local entra no PATH de novos shells/comandos. Python adicional é instalado pelo uv; escolha-o no projeto com `uv venv --python 3.12`.
+Global significa `vault/shared`, disponível em todos os ambientes desta instalação. Local significa `vault/_local/<ambiente>`, persistente e exclusivo daquele ambiente. O wrapper no host executa o gerenciador dentro de um container e pode iniciá-lo se necessário. Sem um nome de ambiente, `dev-pkg` escolhe o primeiro ambiente em execução, em ordem alfabética, ou o primeiro configurado se nenhum estiver rodando. Essa escolha não usa `default-env` nem `DEV_ENVS_ENV`. Operações `local`, `node` e `python` exigem o nome do ambiente no host; `dev-pkg trabalho status` permite inspecionar um ambiente específico.
 
-Pacotes `apt` instalados manualmente desaparecem ao recriar containers. Para persistir sua seleção, altere o Dockerfile e reconstrua. Binaries e runtimes do host não são copiados para o container; isso evita dependência da arquitetura e de caminhos da máquina anterior.
+O PATH de shells e de comandos executados pelo controlador prioriza binários locais, npm local, Node local, binários compartilhados, npm compartilhado e depois as ferramentas da imagem. Uma instalação local pode esconder uma atualização global. Chamadas diretas a `docker exec` sem shell não carregam os ajustes de Node/npm locais; prefira `dev-ctl run` para esses comandos. O runtime Node local entra no PATH de novos shells/comandos. Python adicional é instalado pelo uv; escolha-o no projeto com `uv venv --python 3.12`.
 
-Para compartilhar skills compatíveis, coloque cada pasta em `vault/shared/skills/<nome>` e execute `dev-pkg sync-skills`. A sincronização cria links para perfis Claude e Codex já existentes; a descoberta de skills ainda depende da versão de cada ferramenta. Plugins, MCPs e servidores adicionais são configurados pelo usuário em seus perfis. Nenhum servidor externo vem autenticado.
+Pacotes `apt` instalados manualmente desaparecem ao recriar containers. Para persistir sua seleção, altere o Dockerfile e reconstrua. Binários e runtimes do host não são copiados para o container; isso evita dependência da arquitetura e de caminhos da máquina anterior.
+
+Para compartilhar skills compatíveis, coloque cada pasta em `vault/shared/skills/<nome>` e execute `dev-pkg sync-skills`. A sincronização cria links para perfis Claude e Codex já existentes e também é executada na inicialização dos containers; a descoberta de skills ainda depende da versão de cada ferramenta. Plugins, MCPs e servidores adicionais são configurados pelo usuário em seus perfis. Nenhum servidor externo vem autenticado.
+
+O [guia do n8n-agent](N8N-AGENT-ATUALIZACAO.md) explica versões, tags, instalação compartilhada e testes do código local antes de publicar.
 
 ## 8. Docker dentro do ambiente
 
@@ -133,14 +147,42 @@ O Compose aloca a rede automaticamente. Se sua VPN/LAN conflitar, defina uma sub
 
 ## 9. Atualizar e remover
 
-`dev-ctl update-cli all` atualiza uma vez a camada compartilhada, usada por todos os ambientes. `dev-ctl build --no-cache` reconstrói a imagem; um pacote já instalado em `vault/shared` pode prevalecer sobre a versão da imagem. Para fixar versões, ajuste o Dockerfile e também as instalações na camada compartilhada.
+São três operações diferentes:
 
-`down` remove containers e rede, preservando volumes Docker e arquivos. `remove-env` pede confirmação, para o ambiente e remove sua definição; preserva workspace, perfis, ferramentas locais e volumes. A remoção definitiva de dados é manual e está descrita em [migração e publicação](MIGRACAO-E-PUBLICACAO.md).
+```bash
+# Atualizar Claude, Codex e agy na camada compartilhada.
+dev-ctl update-cli all
+# Ou somente um: claude, codex ou agy.
+dev-ctl update-cli agy
+
+# Construir a imagem com o código atual de docker/.
+dev-ctl build
+# Aplicar a imagem e a configuração aos ambientes.
+dev-ctl up all
+```
+
+`update-cli` escolhe um ambiente em execução, ou o primeiro configurado, e pode iniciá-lo. Não atualiza os outros pacotes npm/uv nem o n8n-agent. Claude e Codex são atualizados pelo npm; o agy usa `agy update`. A mudança é compartilhada, mas uma instalação local pode prevalecer. Reabra processos das CLIs após atualizar.
+
+`build --no-cache` refaz as etapas da imagem, sem recriar containers; use `up` depois. Isso não substitui ferramentas persistidas em `vault/shared` ou `vault/_local`. Para controlar versões, ajuste tanto a imagem quanto as camadas persistentes. O agy instalado na imagem usa o canal estável do instalador e não possui argumento de versão no Dockerfile atual. A opção Docker `--pull` pode ser passada ao build para buscar novamente as imagens base.
+
+`down` remove containers e rede, preservando volumes Docker e arquivos. `remove-env` pede confirmação, para o ambiente e remove sua definição; preserva workspace, perfis, ferramentas locais, histórico de Bash e volumes. O estado `vault/_state/<ambiente>.env` é removido junto da definição. A remoção definitiva de dados é manual e está descrita em [migração e publicação](MIGRACAO-E-PUBLICACAO.md).
 
 ## 10. Comandos diretamente no host
 
 O setup instala `dev-ctl`, `dev-status`, `dev-pkg`, `with-env`, `cli-status`, `cli-login`, `cli-run`, `cli-profile`, `cli-update`, `switch-cli`, `dev-extensions`, `dev-<ambiente>` e `code-<ambiente>`. Os links resolvem a pasta real da instalação, inclusive quando ela contém espaços. Não substituem arquivos ou programas de terceiros.
 
-Os `cli-*` do host encaminham para o ambiente selecionado com `dev-ctl default-env NOME`; use `--env NOME` antes dos outros argumentos para escolher outro somente nessa chamada. `cli-login` continua usando o container temporário de autenticação. `use-cli` é uma função dentro do container e altera somente sua aba Bash; use `with-env` para um contexto no host.
+A seleção de ambiente depende do comando:
+
+| Comando no host | Seleção e alcance |
+| --- | --- |
+| `cli-status`, `cli-login`, `cli-run`, `switch-cli`, `dev-extensions` | `--env NOME` no início, depois `DEV_ENVS_ENV`, depois `default-env`, depois o primeiro ambiente configurado |
+| `cli-profile` | Perfis compartilhados do cofre; não há uma lista exclusiva por ambiente |
+| `cli-update` / `dev-ctl update-cli` | Ferramentas compartilhadas; executor escolhido automaticamente entre ambientes em execução/configurados |
+| `dev-pkg` | Nome do ambiente antes da operação; sem nome, escolha automática descrita na seção de pacotes |
+| `dev-<nome>` / `code-<nome>` | Ambiente fixado no nome do comando |
+
+`--env` é reconhecido no início dos wrappers, não como opção geral de `dev-ctl`. Em `cli-update` e `cli-profile`, ele não restringe a operação ao ambiente indicado. `cli-login` continua usando o container temporário de autenticação. `use-cli` é uma função dentro do container e altera somente sua aba Bash; use `with-env` para um contexto no host.
+
+`dev-ctl run AMBIENTE COMANDO ...` não aloca TTY nem mantém stdin interativo. Use-o para versões, consultas e automações. Para o terminal interativo do agy e outras CLIs, use `dev-ctl enter AMBIENTE` e execute a ferramenta ali. No host, `cli-run` aloca terminal quando a própria chamada está em um terminal interativo.
 
 A criação e remoção de ambientes atualizam os comandos instalados. `dev-ctl install-commands` pode ser usado para reparo. A migração da estrutura antiga está no [guia específico](MIGRAR-INSTALACAO-ANTIGA.md).

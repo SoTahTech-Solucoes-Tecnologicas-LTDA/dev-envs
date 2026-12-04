@@ -51,7 +51,7 @@ def main():
                 assert run('docker', 'exec', name, 'docker', 'info', '--format', '{{.Name}}') == name + '-docker'
                 assert not run('docker', 'exec', name, 'docker', 'ps', '-aq')
                 assert run('docker', 'exec', name, 'id', '-u') == str(os.getuid())
-                for binary in ('node', 'npm', 'python3', 'uv', 'claude', 'codex', 'gemini', 'gh', 'docker'):
+                for binary in ('node', 'npm', 'python3', 'uv', 'claude', 'codex', 'agy', 'gh', 'docker'):
                     result = run('docker', 'exec', name, binary, '--version')
                     assert result, binary
                 print('PASS: image tools, UID and separate healthy daemon:', name, flush=True)

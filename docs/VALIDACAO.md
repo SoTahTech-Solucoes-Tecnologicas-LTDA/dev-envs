@@ -1,6 +1,6 @@
 # Validação da versão pública
 
-Validação realizada em **2 de dezembro de 2026**, em Linux x86_64, com Docker Engine 29.9.2 e Docker Compose 5.6.1.
+Validação inicial realizada em **2 de dezembro de 2026**, em Linux x86_64, com Docker Engine 29.9.2 e Docker Compose 5.6.1.
 
 ## Resultados
 
@@ -20,7 +20,32 @@ A revisão dos arquivos distribuídos não encontrou nomes de contas/empresas da
 
 Os testes adicionais cobrem a instalação automática dos comandos em um home temporário, caminhos com espaços, conflito com programas existentes, escolha de ambiente para `cli-*`, migração simulada com cópia independente, preservação da origem e recusa de sobrescrita. A migração real das contas da instalação de origem não foi executada.
 
-## Limites desta validação
+## Atualização para Antigravity em 3 de dezembro de 2026
+
+- **38 testes offline passaram**, incluindo importação privada de credenciais, recusa de sobrescrita, migração das associações antigas e seleção persistente do agy.
+- A sintaxe dos 16 arquivos Bash passou novamente.
+- A imagem foi construída com Antigravity CLI **1.5.23**, sem o pacote antigo Gemini CLI.
+- A conta Antigravity já conectada no host foi importada explicitamente, com armazenamento em arquivo de permissão `600`, sem alterar o keyring de origem.
+- Os três ambientes existentes foram recriados com a imagem nova; `agy usage --json` retornou `SUCCESS` nos três. A consulta retornou os limites da conta.
+- O atualizador compartilhado `update-cli agy` executou o atualizador nativo com sucesso.
+- Após uma nova recriação, o perfil permaneceu selecionado e autenticado. Shells de login resolveram `agy` na camada compartilhada e não encontraram o comando antigo `gemini`.
+
+Esta atualização não repetiu o cenário completo de Docker aninhado descrito no registro inicial. Não houve novo login OAuth interativo nem execução de prompts nos modelos; a validação usou a credencial importada e o comando nativo de consulta de uso. O n8n-agent recebeu somente um guia; sua instalação e seu repositório de origem não foram alterados.
+
+## Revisão documental em 4 de dezembro de 2026
+
+Os guias foram confrontados com o controlador, o modelo Compose, o entrypoint e os scripts do container. As correções incluem seleção de ambientes, diferenças entre build e aplicação da imagem, abertura da pasta atual, uso sem TTY de `run`, persistência de perfis e conteúdo dos backups.
+
+Uma conferência com diretórios temporários e chamadas Docker simuladas confirmou:
+
+- `cli-status --env` respeita o ambiente indicado; `cli-update` e `dev-pkg` escolhem o executor automaticamente para as operações descritas nos guias.
+- `run` não solicita terminal interativo, e `enter`/`code` resolvem a pasta atual quando ela pertence ao ambiente.
+- O backup exclui `vault/shared`, `history.jsonl` e arquivos `.sqlite`, mas inclui um banco `.db` e uma skill regular dentro de um perfil.
+- Os links locais dos 14 documentos existentes na revisão apontam para destinos válidos; `git diff --check` passou.
+
+Essa revisão alterou somente documentação. Não executou atualizações de pacotes, logins, restaurações reais nem recriação de containers.
+
+## Limites da validação inicial
 
 Não foram realizados logins OAuth em contas reais, uso interativo das CLIs de IA, conexão gráfica do VS Code ou download das extensões pelo Marketplace. O caminho de criptografia com `age` não foi exercitado porque essa dependência opcional não estava instalada no host; o backup privado sem criptografia e sua restauração foram testados.
 
