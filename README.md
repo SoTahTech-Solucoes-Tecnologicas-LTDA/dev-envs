@@ -59,6 +59,7 @@ Repetir o setup mantém as definições dos ambientes existentes e suas contas; 
 | Criar ambiente usando contas de outro | `dev-ctl new-env projeto trabalho` |
 | Criar outro perfil de conta | `dev-ctl profile add codex pesquisa` |
 | Selecionar perfil de forma persistente | `dev-ctl switch trabalho codex pesquisa` |
+| Mapear alias SSH do host no perfil Git | `dev-ctl ssh-alias add trabalho github-trabalho` |
 | Montar pasta do computador | `dev-ctl mount trabalho ~/projetos/meu-app app` |
 | Abrir a pasta montada | `dev-ctl code trabalho /ext/app` |
 | Usar as contas no host | `with-env trabalho gh auth status` |

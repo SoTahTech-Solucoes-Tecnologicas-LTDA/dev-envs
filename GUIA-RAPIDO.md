@@ -21,6 +21,12 @@ dev-ctl profile add codex pesquisa
 dev-ctl login codex pesquisa
 dev-ctl switch trabalho codex pesquisa
 
+# Git e aliases SSH por perfil (sem alterar os remotes dos repositórios).
+dev-ctl identity trabalho "Seu Nome" "voce@empresa.example"
+dev-ctl ssh-key trabalho ~/.ssh/id_ed25519_trabalho
+dev-ctl ssh-alias add trabalho github-trabalho
+dev-ctl ssh-alias list
+
 # Terminal e editor (usam a pasta atual se estiver montada no ambiente).
 dev-ctl enter trabalho
 dev-ctl code trabalho

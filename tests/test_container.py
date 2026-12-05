@@ -112,6 +112,23 @@ class ContainerScripts(unittest.TestCase):
                    'test "$(readlink -f "$CODEX_HOME")" = "$VAULT_ROOT/codex/account-b"')
         subprocess.run(['bash', '-c', command, '_', str(SCRIPTS / 'dev-bashrc.sh')], env=self.env, check=True)
 
+    def test_ssh_alias_insteadof_works_with_container_git_ssh_command(self):
+        self.start()
+        gitfile = self.vault / 'gh/account-a/.gitconfig'
+        subprocess.run(['git', 'config', '--file', str(gitfile), '--add',
+                        'url.git@github.com:.insteadOf', 'git@github-alias:'], check=True)
+        log = self.base / 'ssh-call.log'
+        ssh_stub = self.bin / 'ssh'
+        ssh_stub.write_text(f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" > "{log}"\nexit 1\n')
+        ssh_stub.chmod(0o755)
+        command = 'source "$1"; git ls-remote git@github-alias:org/repo.git'
+        subprocess.run(['bash', '-c', command, '_', str(SCRIPTS / 'dev-bashrc.sh')],
+                       env=self.env, capture_output=True)
+        recorded = log.read_text()
+        self.assertIn('-F /dev/null', recorded)
+        self.assertIn(str(self.home / '.ssh/id_ed25519'), recorded)
+        self.assertIn('git@github.com', recorded)
+
 
 if __name__ == '__main__':
     unittest.main()

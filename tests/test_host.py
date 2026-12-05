@@ -254,6 +254,64 @@ class HostTests(unittest.TestCase):
                 with self.assertRaises(ValueError): app.restore(output)
                 self.assertFalse((Path(self.temp.name) / 'outside').exists())
 
+    def test_ssh_alias_add_update_list_remove_and_rewrite(self):
+        self.new('pessoal')
+        self.new('trabalho')
+        (self.root / 'vault/ssh/pessoal').mkdir(parents=True, exist_ok=True)
+        (self.root / 'vault/ssh/pessoal/id_ed25519').write_text('PRIVATE-KEY')
+        app.main(['ssh-alias', 'add', 'pessoal', 'github-pessoal'])
+        app.main(['ssh-alias', 'add', 'pessoal', 'github-pessoal'])  # Idempotent
+        app.main(['ssh-alias', 'add', 'pessoal', 'gitlab-custom', 'gitlab.com'])
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            app.main(['ssh-alias', 'add', 'trabalho', 'github-trabalho', 'https://github.com/'])
+        self.assertEqual(err.getvalue(), '')
+        gitfile = self.root / 'vault/gh/pessoal/.gitconfig'
+        self.assertEqual(app.git_ssh_aliases(gitfile), [
+            ('git@github.com:', 'git@github-pessoal:'),
+            ('ssh://git@github.com/', 'ssh://git@github-pessoal/'),
+            ('git@gitlab.com:', 'git@gitlab-custom:'),
+            ('ssh://git@gitlab.com/', 'ssh://git@gitlab-custom/'),
+        ])
+        # Updating an existing alias to a new target replaces the old mapping cleanly.
+        app.main(['ssh-alias', 'add', 'pessoal', 'github-pessoal', 'git@git.example.com:'])
+        self.assertEqual(app.git_ssh_aliases(gitfile), [
+            ('ssh://git@github.com/', 'ssh://git@github-pessoal/'),
+            ('git@gitlab.com:', 'git@gitlab-custom:'),
+            ('ssh://git@gitlab.com/', 'ssh://git@gitlab-custom/'),
+            ('git@git.example.com:', 'git@github-pessoal:'),
+        ])
+        # Verify real Git URL rewriting under GIT_CONFIG_GLOBAL without network.
+        app.main(['ssh-alias', 'add', 'pessoal', 'github-pessoal'])
+        log = Path(self.temp.name) / 'ssh-args.log'
+        stub = Path(self.temp.name) / 'ssh-stub.sh'
+        stub.write_text(f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" > "{log}"\nexit 1\n')
+        stub.chmod(0o755)
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=str(gitfile), GIT_SSH_COMMAND=str(stub))
+        subprocess.run(['git', 'ls-remote', 'git@github-pessoal:org/repo.git'], env=env, capture_output=True)
+        self.assertIn('git@github.com', log.read_text())
+
+        # List and remove work without modifying unrelated entries.
+        listed = io.StringIO()
+        with contextlib.redirect_stdout(listed):
+            app.main(['ssh-alias', 'list', 'pessoal'])
+        self.assertIn('pessoal: git@github-pessoal: -> git@github.com:', listed.getvalue())
+        app.main(['ssh-alias', 'remove', 'pessoal', 'github-pessoal'])
+        self.assertEqual(app.git_ssh_aliases(gitfile), [
+            ('git@gitlab.com:', 'git@gitlab-custom:'),
+            ('ssh://git@gitlab.com/', 'ssh://git@gitlab-custom/'),
+        ])
+
+    def test_ssh_alias_validation_warning_and_list_no_side_effects(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            app.main(['ssh-alias', 'add', 'novo', 'github-novo'])
+        self.assertIn('dev-ctl ssh-key novo', err.getvalue())
+        for bad in (['add', 'novo', '-bad'], ['add', 'novo', 'bad space'],
+                    ['add', 'novo', 'github.com'], ['add', 'novo', 'git@a:b'],
+                    ['remove', 'novo', 'inexistente'], ['list', 'ausente']):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                app.main(['ssh-alias', *bad])
+        self.assertFalse((self.root / 'vault/gh/ausente').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

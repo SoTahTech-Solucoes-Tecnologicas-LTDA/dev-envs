@@ -66,7 +66,36 @@ SSH é opcional. Copie explicitamente uma chave **dedicada** que você já cadas
 dev-ctl ssh-key trabalho ~/.ssh/id_ed25519_trabalho
 ```
 
-Ela será armazenada como `vault/ssh/trabalho/id_ed25519`; o arquivo `.pub`, se existir, também será copiado. O nome de armazenamento é fixo, mas o conteúdo da chave não é convertido. A instalação não monta nem importa toda a pasta `~/.ssh`. O cliente SSH seleciona a chave do perfil, ignora o agente e não usa outras chaves do host como alternativa. A primeira conexão exige verificar a chave do servidor. Chaves com senha continuam exigindo desbloqueio interativo; este projeto não encaminha seu agente SSH.
+Ela será armazenada como `vault/ssh/trabalho/id_ed25519`; o arquivo `.pub`, se existir, também será copiado. O nome de armazenamento é fixo, mas o conteúdo da chave não é convertido. A instalação não monta nem importa toda a pasta `~/.ssh`, e o cliente SSH é invocado com `-F /dev/null` para selecionar apenas a chave do perfil, ignorando o agente e qualquer `~/.ssh/config` do host. A primeira conexão exige verificar a chave do servidor. Chaves com senha continuam exigindo desbloqueio interativo; este projeto não encaminha seu agente SSH.
+
+### Aliases SSH do computador (`~/.ssh/config` e `insteadOf`)
+
+Se os seus repositórios no computador usam aliases SSH de conta no `remote` (por exemplo `git@github-trabalho:organizacao/repositorio.git` definido no `~/.ssh/config` do host), esses aliases **não existem** dentro dos containers nem no `with-env`, porque o `~/.ssh/config` do host não é montado e `-F /dev/null` o ignoraria.
+
+Como os diretórios de projetos em `workspaces/` e `/ext/` são compartilhados diretamente com o computador — é **o mesmo `.git` dentro e fora do container** —, alterar o `remote` do repositório para `git@github.com:...` ou `https://...` pode quebrar a seleção de chave SSH quando você rodar `git` normalmente fora do container.
+
+Para manter o `remote` original intacto no repositório e ainda usar a chave certa do perfil dentro do container e no `with-env`, configure um mapeamento `url.<destino>.insteadOf` no `.gitconfig` do perfil `gh`:
+
+```bash
+# Mapeia git@github-trabalho: -> git@github.com: (e ssh://git@github-trabalho/ -> ssh://git@github.com/)
+dev-ctl ssh-alias add trabalho github-trabalho
+
+# Exemplo com outro servidor Git (GitLab) ou prefixo personalizado:
+dev-ctl ssh-alias add trabalho gitlab-empresa gitlab.com
+dev-ctl ssh-alias add trabalho git@custom-alias: git@git.empresa.example:
+
+# Alternativa sem chave SSH em vault/ssh: reescreve o alias para HTTPS usando o helper do gh
+dev-ctl ssh-alias add trabalho github-trabalho https://github.com/
+
+# Consultar e remover mapeamentos:
+dev-ctl ssh-alias list
+dev-ctl ssh-alias list trabalho
+dev-ctl ssh-alias remove trabalho github-trabalho
+```
+
+Esse mapeamento fica gravado apenas em `vault/gh/<perfil>/.gitconfig`, não altera o `.git/config` dos seus projetos e passa a valer imediatamente para comandos `git` (`clone`, `fetch`, `pull`, `push`) dentro dos containers que usam aquele perfil e no `with-env`. Fora do `dev-envs`, no terminal comum do host, o Git continua lendo seu `~/.gitconfig` e `~/.ssh/config` normalmente.
+
+Observação sobre comandos do `gh` CLI: o `insteadOf` é aplicado pelo `git`, não pelo comando `gh`. Dentro do container, subcomandos como `gh pr` ou `gh repo view` leem o `remote` bruto de `.git/config`; em repositórios cujo `remote` usa um alias SSH do host, informe `-R organizacao/repositorio` quando executar esses subcomandos do `gh`.
 
 Configuração local de um repositório (`.git/config`) pode prevalecer sobre a identidade global. Confira `git config --show-origin user.email` antes de commits importantes. A mesma regra de precedência se aplica quando você executa fora do Docker.
 

@@ -22,6 +22,7 @@ from urllib.parse import quote
 ROOT = Path(__file__).resolve().parents[1]
 CLIS = ('claude', 'codex', 'agy', 'gh')
 PROFILE_KEYS = {cli: cli.upper() + '_PROFILE' for cli in CLIS}
+HOST_ALIAS_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
 PUBLIC_DIRS = ('bin', 'lib', 'docker', 'docs', 'tests', '.github')
 PUBLIC_FILES = ('README.md', 'GUIA-RAPIDO.md', 'CONTRIBUTING.md', 'LICENSE',
                 '.gitignore', '.gitattributes', 'setup.sh', 'config.example.json',
@@ -308,6 +309,163 @@ def identity(profile, git_name, email):
             if '\n' in value or '\x00' in value:
                 fail('Identidade Git inválida.')
             execute(['git', 'config', '--file', dest, key, value])
+
+
+def validate_ssh_token(value, label):
+    """Reject empty values, leading hyphens, whitespace or control characters."""
+    if not isinstance(value, str) or not value or value.startswith('-'):
+        fail(label + ' inválido.')
+    if any(ord(ch) < 32 or ch == '\x7f' or ch.isspace() for ch in value):
+        fail(label + ' inválido: não use espaços ou caracteres de controle.')
+    return value
+
+
+def ssh_alias_pairs(alias, target=None):
+    """Build (target_prefix, alias_prefix) URL rewrite pairs for git url.<base>.insteadOf."""
+    validate_ssh_token(alias, 'Alias SSH')
+    if target is not None:
+        validate_ssh_token(target, 'Destino SSH')
+    bare_host = lambda s: '@' not in s and ':' not in s and '/' not in s
+    if bare_host(alias):
+        if not HOST_ALIAS_RE.fullmatch(alias):
+            fail('Alias SSH inválido: use letras, números, ponto, hífen ou sublinhado.')
+        target = 'github.com' if target is None else target
+        if bare_host(target):
+            if not HOST_ALIAS_RE.fullmatch(target):
+                fail('Destino SSH inválido: informe um host (ex.: github.com) ou prefixo completo.')
+            pairs = [(f'git@{target}:', f'git@{alias}:'),
+                     (f'ssh://git@{target}/', f'ssh://git@{alias}/')]
+        elif re.fullmatch(r'https://[^/]+/.*', target) and target.endswith('/'):
+            pairs = [(target, f'git@{alias}:'), (target, f'ssh://git@{alias}/')]
+        elif re.fullmatch(r'ssh://[^/]+/.*', target) and target.endswith('/'):
+            pairs = [(target, f'ssh://git@{alias}/')]
+        elif re.fullmatch(r'[^@:/]+@[^@:/]+:', target):
+            pairs = [(target, f'git@{alias}:')]
+        else:
+            fail('Destino SSH inválido: use um host (ex.: github.com) ou prefixo terminado em : ou /.')
+    else:
+        if not alias.endswith((':', '/')):
+            fail('Prefixo de alias SSH deve terminar em : ou / (ex.: git@github-pessoal:).')
+        scp = re.fullmatch(r'([^@:/]+)@[^@:/]+:', alias)
+        ssh_url = re.fullmatch(r'ssh://([^@:/]+)@[^@:/]+/', alias)
+        if target is None:
+            if scp:
+                target = scp.group(1) + '@github.com:'
+            elif ssh_url:
+                target = f'ssh://{ssh_url.group(1)}@github.com/'
+            else:
+                fail('Informe o destino para prefixos personalizados (ex.: git@github.com:).')
+        elif bare_host(target) and HOST_ALIAS_RE.fullmatch(target):
+            if scp:
+                target = f'{scp.group(1)}@{target}:'
+            elif ssh_url:
+                target = f'ssh://{ssh_url.group(1)}@{target}/'
+            else:
+                fail('Informe o prefixo completo de destino (ex.: git@github.com:).')
+        elif not target.endswith((':', '/')) or ('@' not in target and '://' not in target):
+            fail('Destino SSH inválido: informe um prefixo completo terminado em : ou /.')
+        pairs = [(target, alias)]
+    for dest, src in pairs:
+        if dest == src:
+            fail('Alias e destino SSH são iguais: ' + src)
+    return pairs
+
+
+def git_ssh_aliases(gitfile):
+    """Return [(target_prefix, alias_prefix), ...] configured in a Git config file."""
+    if not gitfile.is_file():
+        return []
+    result = subprocess.run(
+        ['git', 'config', '--file', str(gitfile), '--null', '--get-regexp', r'^url\..*\.insteadof$'],
+        capture_output=True, text=True)
+    if result.returncode == 1 and not result.stdout:
+        return []
+    if result.returncode != 0:
+        fail('Falha ao ler configuração Git em ' + str(gitfile))
+    entries = []
+    for record in result.stdout.split('\x00'):
+        if not record:
+            continue
+        key, _, value = record.partition('\n')
+        if key.startswith('url.') and key.endswith('.insteadof'):
+            entries.append((key[len('url.'):-len('.insteadof')], value))
+    return entries
+
+
+def unset_ssh_alias_entry(gitfile, target_prefix, alias_prefix):
+    """Remove all matching url.<target>.insteadOf values from gitfile."""
+    execute(['git', 'config', '--file', gitfile, '--unset-all',
+             f'url.{target_prefix}.insteadOf', f'^{re.escape(alias_prefix)}$'])
+
+
+def ssh_alias_add(profile, alias, target=None):
+    """Map a host SSH alias inside a gh profile .gitconfig via url.<target>.insteadOf."""
+    profile = name(profile)
+    pairs = ssh_alias_pairs(alias, target)
+    gitfile = ensure_profile('gh', profile) / '.gitconfig'
+    sources = {src for _, src in pairs}
+    for existing_dest, existing_src in dict.fromkeys(git_ssh_aliases(gitfile)):
+        if existing_src in sources:
+            unset_ssh_alias_entry(gitfile, existing_dest, existing_src)
+    for dest, src in pairs:
+        execute(['git', 'config', '--file', gitfile, '--add', f'url.{dest}.insteadOf', src])
+        print(f'{profile}: {src} -> {dest}')
+    if any(not dest.startswith('https://') for dest, _ in pairs) and not (ROOT / 'vault/ssh' / profile / 'id_ed25519').is_file():
+        print(f'Aviso: nenhuma chave SSH dedicada em vault/ssh/{profile}/id_ed25519; '
+              f'copie com: dev-ctl ssh-key {profile} ARQUIVO', file=sys.stderr)
+
+
+def ssh_alias_remove(profile, alias):
+    """Remove mapped url.<target>.insteadOf entries for an alias from a gh profile."""
+    profile = name(profile)
+    validate_ssh_token(alias, 'Alias SSH')
+    gitfile = profile_dir('gh', profile) / '.gitconfig'
+    if not gitfile.is_file():
+        fail('Perfil gh não encontrado: ' + profile)
+    targets = {f'git@{alias}:', f'ssh://git@{alias}/'} if '@' not in alias and ':' not in alias and '/' not in alias else {alias}
+    removed = False
+    for existing_dest, existing_src in dict.fromkeys(git_ssh_aliases(gitfile)):
+        if existing_src in targets:
+            unset_ssh_alias_entry(gitfile, existing_dest, existing_src)
+            print(f'{profile}: removido {existing_src} -> {existing_dest}')
+            removed = True
+    if not removed:
+        fail('Alias SSH não encontrado no perfil ' + profile + ': ' + alias)
+
+
+def ssh_alias_list(profile=None):
+    """Print configured SSH alias rewrites without creating missing profiles."""
+    if profile is not None:
+        profile = name(profile)
+        if not profile_dir('gh', profile).is_dir():
+            fail('Perfil gh não encontrado: ' + profile)
+        profiles = [profile]
+    else:
+        profiles = sorted(p.name for p in (ROOT / 'vault/gh').glob('*') if p.is_dir())
+    found = False
+    for prof in profiles:
+        for dest, src in git_ssh_aliases(profile_dir('gh', prof) / '.gitconfig'):
+            print(f'{prof}: {src} -> {dest}')
+            found = True
+    if not found:
+        print('Nenhum alias SSH configurado.')
+
+
+def ssh_alias(args):
+    """Manage Git url.<base>.insteadOf rules for host SSH aliases in gh profiles."""
+    usage = 'Uso: ssh-alias add PERFIL ALIAS [DESTINO] | ssh-alias remove PERFIL ALIAS | ssh-alias list [PERFIL]'
+    if args[:1] in (['help'], ['--help'], ['-h']):
+        print(usage)
+        return
+    if not args or args[0] in ('list', 'ls'):
+        if len(args) > 2:
+            fail('Uso: ssh-alias list [PERFIL]')
+        return ssh_alias_list(args[1] if len(args) == 2 else None)
+    if args[0] == 'add' and len(args) in (3, 4):
+        return ssh_alias_add(args[1], args[2], args[3] if len(args) == 4 else None)
+    if args[0] in ('remove', 'rm') and len(args) == 3:
+        return ssh_alias_remove(args[1], args[2])
+    fail(usage)
 
 
 def setup(args):
@@ -795,6 +953,7 @@ def main(argv=None):
   import-host CLI PERFIL              Importar só arquivos de autenticação
   identity PERFIL NOME EMAIL          Configurar identidade Git (perfil gh)
   ssh-key PERFIL ARQUIVO              Copiar chave dedicada ao cofre
+  ssh-alias add|remove|list ...       Mapear alias SSH do host (perfil gh)
   with-env AMBIENTE [COMANDO...]       Usar perfis no host (sem isolamento)
   pkg [AMBIENTE] COMANDO...           Pacotes globais/locais e runtimes
   update-cli [CLI|all]                Atualizar CLIs na camada compartilhada
@@ -858,6 +1017,8 @@ def main(argv=None):
         public = Path(str(source) + '.pub')
         if public.is_file(): shutil.copyfile(public, Path(str(dest) + '.pub'))
         return
+    if action == 'ssh-alias':
+        return ssh_alias(args)
     if action == 'login' and len(args) == 2:
         cli, profile = cli_name(args[0]), name(args[1])
         docker_ready(); ensure_profile(cli, profile)

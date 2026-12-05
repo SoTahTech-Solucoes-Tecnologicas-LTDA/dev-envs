@@ -44,7 +44,7 @@ git push origin v0.2.0
 
 A tag `v0.2.0` deve apontar para o commit cujo `pyproject.toml` contém `0.2.0`. Criar uma Release no GitHub é opcional e serve para apresentar as notas e os artefatos. Publicar apenas uma branch não cria uma versão numerada automaticamente.
 
-O remote local pode usar um alias SSH específico da sua máquina. Para instalar dentro dos containers, use a URL HTTPS abaixo; se o repositório for privado, autentique o GitHub no ambiente que fará a instalação.
+O remote local pode usar um alias SSH específico da sua máquina. Para instalar dentro dos containers, use a URL HTTPS abaixo; se o repositório for privado, autentique o GitHub no ambiente que fará a instalação. Para comandos Git dentro do container em repositórios que usam aliases SSH no `remote`, mapeie o alias com `dev-ctl ssh-alias add` conforme [o guia de uso](GUIA-COMPLETO-DE-USO.md).
 
 ## Testar o código local antes de publicar
 
