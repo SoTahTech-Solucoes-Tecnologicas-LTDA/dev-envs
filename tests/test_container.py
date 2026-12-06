@@ -129,6 +129,28 @@ class ContainerScripts(unittest.TestCase):
         self.assertIn(str(self.home / '.ssh/id_ed25519'), recorded)
         self.assertIn('git@github.com', recorded)
 
+    def test_entrypoint_and_bashrc_configure_shared_caches_and_local_rust(self):
+        self.start()
+        for sub in ('uv', 'pip', 'npm'):
+            self.assertTrue((self.vault / 'shared/cache' / sub).is_dir())
+        command = (
+            'source "$1"; '
+            'printf "%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s" '
+            '"$UV_CACHE_DIR" "$UV_LINK_MODE" "$PIP_CACHE_DIR" '
+            '"$NPM_CONFIG_CACHE" "$CARGO_HOME" "$RUSTUP_HOME" "$PATH"'
+        )
+        out = subprocess.check_output(
+            ['bash', '-c', command, '_', str(SCRIPTS / 'dev-bashrc.sh')],
+            env=self.env, text=True,
+        ).splitlines()
+        self.assertEqual(out[0], str(self.vault / 'shared/cache/uv'))
+        self.assertEqual(out[1], 'copy')
+        self.assertEqual(out[2], str(self.vault / 'shared/cache/pip'))
+        self.assertEqual(out[3], str(self.vault / 'shared/cache/npm'))
+        self.assertEqual(out[4], str(self.vault / '_local/sample/cargo'))
+        self.assertEqual(out[5], str(self.vault / '_local/sample/rustup'))
+        self.assertIn(str(self.vault / '_local/sample/cargo/bin'), out[6].split(':'))
+
 
 if __name__ == '__main__':
     unittest.main()

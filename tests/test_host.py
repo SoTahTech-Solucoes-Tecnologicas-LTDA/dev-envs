@@ -312,6 +312,136 @@ class HostTests(unittest.TestCase):
                 app.main(['ssh-alias', *bad])
         self.assertFalse((self.root / 'vault/gh/ausente').exists())
 
+    def test_dind_daemon_config_defaults_custom_and_disabled(self):
+        self.new('pessoal')
+        model = app.compose_model('pessoal')
+        daemon = model['services']['docker']
+        self.assertEqual(daemon['environment']['DOCKER_HOST'], app.DIND_SOCKET)
+        self.assertIn('entrypoint', daemon)
+        gc = json.loads(daemon['environment']['DEV_DIND_DAEMON_CONFIG'])['builder']['gc']
+        self.assertTrue(gc['enabled'])
+        self.assertEqual(gc['defaultKeepStorage'], '10GB')
+        self.assertEqual(gc['policy'], [
+            {'keepStorage': '5GB', 'filter': ['unused-for=168h']},
+            {'keepStorage': '10GB', 'all': True},
+        ])
+        with patch.object(app, 'execute'):
+            app.compose('pessoal', 'config')
+        generated = (self.root / 'envs/pessoal/compose.generated.json').read_text()
+        entry_cmd = json.loads(generated)['services']['docker']['entrypoint'][2]
+        self.assertIn('$$DEV_DIND_DAEMON_CONFIG', entry_cmd)
+        self.assertIn('"$$@"', entry_cmd)
+
+        cfg = app.env_config('pessoal')
+        cfg['docker_build_cache_limit'] = '5gb'
+        app.atomic_json(self.root / 'envs/pessoal/config.json', cfg)
+        custom_gc = json.loads(app.compose_model('pessoal')['services']['docker']['environment']['DEV_DIND_DAEMON_CONFIG'])['builder']['gc']
+        self.assertEqual(custom_gc['defaultKeepStorage'], '5GB')
+        self.assertEqual(custom_gc['policy'][0]['keepStorage'], '2500MB')
+
+        for disabled in ('off', False):
+            cfg['docker_build_cache_limit'] = disabled
+            app.atomic_json(self.root / 'envs/pessoal/config.json', cfg)
+            d = app.compose_model('pessoal')['services']['docker']
+            self.assertEqual(d['environment']['DOCKER_HOST'], app.DIND_SOCKET)
+            self.assertNotIn('DEV_DIND_DAEMON_CONFIG', d['environment'])
+            self.assertNotIn('entrypoint', d)
+
+        for bad in ('10XB', '-5GB', True, 123):
+            cfg['docker_build_cache_limit'] = bad
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                app.validate_env(cfg)
+
+    def test_ensure_dirs_creates_shared_cache_and_backup_excludes_it(self):
+        self.new('pessoal')
+        app.ensure_dirs()
+        for sub in ('uv', 'pip', 'npm'):
+            self.assertTrue((self.root / 'vault/shared/cache' / sub).is_dir())
+        (self.root / 'vault/shared/cache/uv/wheel.whl').write_text('CACHE_SENTINEL')
+        (self.root / 'vault/_local/pessoal/cargo/bin').mkdir(parents=True)
+        (self.root / 'vault/_local/pessoal/cargo/bin/tool').write_text('LOCAL_SENTINEL')
+        (self.root / 'vault/codex/pessoal/auth.json').write_text('AUTH_OK')
+        output = Path(self.temp.name) / 'backup.tar.gz'
+        app.archive(output)
+        with tarfile.open(output) as tar:
+            names = tar.getnames()
+            self.assertIn('vault/codex/pessoal/auth.json', names)
+            self.assertFalse(any('shared/cache' in n or '_local/' in n for n in names))
+
+    def test_disk_reports_sizes_without_side_effects(self):
+        self.new('pessoal')
+        (self.root / 'workspaces/pessoal/data.bin').write_bytes(b'x' * 4096)
+        before = {str(p): p.stat().st_mtime_ns for p in self.root.rglob('*')}
+        df_json = '\n'.join([
+            json.dumps({'Type': 'Images', 'TotalCount': '2', 'Active': '0', 'Size': '1.2GB', 'Reclaimable': '1.2GB'}),
+            json.dumps({'Type': 'Build Cache', 'TotalCount': '5', 'Active': '0', 'Size': '4.5GB', 'Reclaimable': '4.5GB'}),
+        ])
+        def fake_capture(cmd):
+            if cmd[:3] == ['docker', 'volume', 'ls']:
+                return 0, 'vol1\nvol2', ''
+            if 'system' in cmd and 'df' in cmd:
+                return 0, df_json, ''
+            if 'ps' in cmd:
+                return 0, 'stuck_build', ''
+            if 'image' in cmd:
+                return 0, 'sha256:abc', ''
+            return 0, '', ''
+        buf = io.StringIO()
+        with patch.object(app, 'container_is_running', return_value=True), \
+             patch.object(app, 'capture_optional', side_effect=fake_capture), \
+             contextlib.redirect_stdout(buf):
+            app.main(['disk', 'pessoal', '--json'])
+        after = {str(p): p.stat().st_mtime_ns for p in self.root.rglob('*')}
+        self.assertEqual(before, after)
+        report = json.loads(buf.getvalue())
+        self.assertEqual(report['host_docker']['dangling_volumes'], 2)
+        self.assertEqual(report['environments'][0]['dind']['stopped_containers'], ['stuck_build'])
+        self.assertEqual(report['environments'][0]['dind']['dangling_images'], 1)
+        self.assertGreaterEqual(report['environments'][0]['workspace_bytes'], 4096)
+
+    def test_prune_defaults_dry_run_and_confirmation(self):
+        self.new('pessoal')
+        buf = io.StringIO()
+        with patch.object(app, 'execute') as run, contextlib.redirect_stdout(buf):
+            app.main(['prune', 'pessoal', '--dry-run'])
+        run.assert_not_called()
+        preview = buf.getvalue()
+        self.assertIn('image prune -f', preview)
+        self.assertNotIn('image prune -af', preview)
+        self.assertIn('builder prune -af', preview)
+        self.assertIn('uv cache prune', preview)
+
+        calls = []
+        with patch.object(app, 'docker_ready'), \
+             patch.object(app, 'container_is_running', return_value=True), \
+             patch.object(app, 'execute', side_effect=lambda cmd, **kw: calls.append(list(map(str, cmd)))):
+            app.main(['prune', 'pessoal', '--keep-storage', '5gb'])
+        self.assertTrue(any(c[-3:] == ['image', 'prune', '-f'] for c in calls))
+        self.assertTrue(any(c[-5:] == ['builder', 'prune', '-af', '--reserved-space', '5GB'] for c in calls))
+        self.assertFalse(any('container' in c and 'prune' in c for c in calls))
+
+        for bad_flags in (['--all'], ['--stopped-containers'], ['--volumes']):
+            with self.subTest(flags=bad_flags), patch('sys.stdin.isatty', return_value=False), \
+                 self.assertRaises(ValueError):
+                app.main(['prune', 'pessoal', *bad_flags])
+
+        calls.clear()
+        with patch.object(app, 'docker_ready'), \
+             patch.object(app, 'container_is_running', return_value=True), \
+             patch.object(app, 'execute', side_effect=lambda cmd, **kw: calls.append(list(map(str, cmd)))):
+            app.main(['prune', 'pessoal', '--all', '--volumes', '--host', '--yes'])
+        self.assertTrue(any('container' in c and 'prune' in c for c in calls))
+        self.assertTrue(any(c[-3:] == ['image', 'prune', '-af'] and '-H' in c for c in calls))
+        self.assertTrue(any(c[-3:] == ['volume', 'prune', '-f'] and '-H' in c for c in calls))
+        self.assertIn(['docker', 'image', 'prune', '-af'], calls)
+        self.assertIn(['docker', 'volume', 'prune', '-f'], calls)
+
+        host_only = io.StringIO()
+        with contextlib.redirect_stdout(host_only):
+            app.main(['prune', '--host', '--dry-run'])
+        self.assertNotIn('pessoal DinD', host_only.getvalue())
+        self.assertIn('host Docker imagens', host_only.getvalue())
+
 
 if __name__ == '__main__':
     unittest.main()

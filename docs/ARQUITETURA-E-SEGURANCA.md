@@ -11,7 +11,7 @@ Cada ambiente é um projeto Compose com dois serviços:
 | `dev` | Terminal, editor, CLIs, cliente Docker e ferramentas | Workspaces e cofre montados do host |
 | `docker` | Daemon Docker-in-Docker exclusivo | Volumes próprios para dados e socket |
 
-O serviço `dev` usa a rede do serviço `docker` e acessa seu daemon por um socket Unix interno. O socket `/var/run/docker.sock` do host não é montado. O daemon aninhado não publica API TCP. As portas das aplicações são publicadas no serviço `docker`, somente no loopback do host.
+O serviço `dev` usa a rede do serviço `docker` e acessa seu daemon por um socket Unix interno. O socket `/var/run/docker.sock` do host não é montado. O daemon aninhado define `DOCKER_HOST` para o socket interno, grava `/etc/docker/daemon.json` com política padrão de coleta de lixo do BuildKit (`docker_build_cache_limit`, padrão `10GB`) e não publica API TCP. As portas das aplicações são publicadas no serviço `docker`, somente no loopback do host.
 
 O nome do projeto/container inclui um namespace local persistente, evitando colisões com outras instalações. Ele é guardado em `.dev-envs/settings.json`; mover a pasta preservando esse arquivo conserva os nomes. Não use simultaneamente duas cópias desse arquivo com o mesmo namespace no mesmo daemon. Para instalações independentes, execute o setup separadamente ou escolha `--namespace` na primeira execução.
 

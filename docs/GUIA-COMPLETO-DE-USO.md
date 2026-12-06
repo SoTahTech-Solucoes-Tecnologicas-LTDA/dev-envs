@@ -145,7 +145,9 @@ dev-pkg trabalho python 3.12
 
 Global significa `vault/shared`, disponível em todos os ambientes desta instalação. Local significa `vault/_local/<ambiente>`, persistente e exclusivo daquele ambiente. O wrapper no host executa o gerenciador dentro de um container e pode iniciá-lo se necessário. Sem um nome de ambiente, `dev-pkg` escolhe o primeiro ambiente em execução, em ordem alfabética, ou o primeiro configurado se nenhum estiver rodando. Essa escolha não usa `default-env` nem `DEV_ENVS_ENV`. Operações `local`, `node` e `python` exigem o nome do ambiente no host; `dev-pkg trabalho status` permite inspecionar um ambiente específico.
 
-O PATH de shells e de comandos executados pelo controlador prioriza binários locais, npm local, Node local, binários compartilhados, npm compartilhado e depois as ferramentas da imagem. Uma instalação local pode esconder uma atualização global. Chamadas diretas a `docker exec` sem shell não carregam os ajustes de Node/npm locais; prefira `dev-ctl run` para esses comandos. O runtime Node local entra no PATH de novos shells/comandos. Python adicional é instalado pelo uv; escolha-o no projeto com `uv venv --python 3.12`.
+O PATH de shells e de comandos executados pelo controlador prioriza binários locais, npm local, Node local, Cargo local, binários compartilhados, npm compartilhado e depois as ferramentas da imagem. Uma instalação local pode esconder uma atualização global. Chamadas diretas a `docker exec` sem shell não carregam os ajustes de Node/npm/Cargo locais; prefira `dev-ctl run` para esses comandos. O runtime Node local entra no PATH de novos shells/comandos. Python adicional é instalado pelo uv; escolha-o no projeto com `uv venv --python 3.12`.
+
+Os caches de `uv`, `pip` e `npm` são direcionados para `vault/shared/cache` (com `UV_LINK_MODE=copy` para evitar avisos entre montagens diferentes), evitando duplicação entre ambientes e crescimento da camada gravável dos containers; esses caches são excluídos de backups privados e da exportação pública. Se você instalar Rust dentro de um ambiente, `CARGO_HOME` e `RUSTUP_HOME` apontam para `vault/_local/<ambiente>/cargo` e `rustup`, sem ocupar espaço quando não usados.
 
 Pacotes `apt` instalados manualmente desaparecem ao recriar containers. Para persistir sua seleção, altere o Dockerfile e reconstrua. Binários e runtimes do host não são copiados para o container; isso evita dependência da arquitetura e de caminhos da máquina anterior.
 
@@ -173,6 +175,27 @@ Cada ambiente publica seis portas locais, mapeadas para `3000-3005`, e uma porta
 As portas ficam vinculadas a `127.0.0.1` no host. Portas UDP e faixas adicionais exigem adaptar `compose_model()` no controlador. As portas livres são verificadas na criação, mas outra aplicação ainda pode ocupá-las antes da subida; nesse caso, mude a configuração e tente novamente.
 
 O Compose aloca a rede automaticamente. Se sua VPN/LAN conflitar, defina uma sub-rede livre no campo `subnet`, pare o ambiente e suba novamente. Nenhuma faixa é livre em todas as redes. O projeto não executa `docker network prune` no host.
+
+### Limite de cache DinD, diagnóstico (`disk`) e limpeza (`prune`)
+
+Por padrão, cada sidecar DinD é configurado com coleta automática de lixo (*garbage collection*) do BuildKit via `/etc/docker/daemon.json`, mantendo até `10GB` de cache de build (removendo antes entradas sem uso há mais de 7 dias). Você pode ajustar esse limite por ambiente com `docker_build_cache_limit` em `envs/<nome>/config.json` (por exemplo `"20GB"`, `"512MB"` ou `"off"` para desativar) e aplicar com `dev-ctl up <nome>`. O sidecar também define `DOCKER_HOST=unix:///run/dev-docker/docker.sock` para consultas diretas.
+
+Para acompanhar e limpar espaço em disco sem reiniciar ambientes em execução:
+
+```bash
+dev-ctl disk                        # Partição do host, vault, workspaces e daemons DinD
+dev-ctl disk --deep                 # Inclui tamanho gravável (/tmp, home) e Docker do host
+dev-ctl disk --json                 # Saída estruturada, sem efeitos colaterais
+
+dev-ctl prune --dry-run             # Mostra as ações sem apagar nada
+dev-ctl prune                       # Limpa build cache, imagens <none> no DinD e caches uv/pip/npm
+dev-ctl prune trabalho --reserved-space 5GB
+dev-ctl prune trabalho --stopped-containers --yes
+dev-ctl prune trabalho --all --volumes --yes   # Inclui imagens nomeadas sem uso e volumes
+dev-ctl prune --host                # Limpa imagens órfãs no Docker do host (use --volumes com cuidado)
+```
+
+Por segurança, `dev-ctl prune` **não** remove imagens nomeadas sem uso, containers parados nem volumes sem flags explícitas (`--all`, `--stopped-containers`, `--volumes`) e confirmação, e não apaga `/tmp` de containers em execução para não interromper agentes ativos. Quando quiser zerar a camada gravável de um container específico (como `/tmp` ou pacotes `apt` manuais), use `dev-ctl restart AMBIENTE` após encerrar processos ativos ali.
 
 ## 9. Atualizar e remover
 

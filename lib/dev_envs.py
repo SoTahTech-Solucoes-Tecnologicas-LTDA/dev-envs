@@ -23,6 +23,18 @@ ROOT = Path(__file__).resolve().parents[1]
 CLIS = ('claude', 'codex', 'agy', 'gh')
 PROFILE_KEYS = {cli: cli.upper() + '_PROFILE' for cli in CLIS}
 HOST_ALIAS_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
+DEFAULT_DIND_CACHE_LIMIT = '10GB'
+DIND_SOCKET = 'unix:///run/dev-docker/docker.sock'
+SIZE_RE = re.compile(r'^([1-9]\d*)(B|KB|MB|GB|TB|KIB|MIB|GIB|TIB)$', re.IGNORECASE)
+SIZE_ZERO_RE = re.compile(r'^0(?:B|KB|MB|GB|TB|KIB|MIB|GIB|TIB)?$', re.IGNORECASE)
+SIZE_UNIT_MAP = {
+    'b': 'B', 'kb': 'KB', 'mb': 'MB', 'gb': 'GB', 'tb': 'TB',
+    'kib': 'KiB', 'mib': 'MiB', 'gib': 'GiB', 'tib': 'TiB',
+}
+SIZE_STEP_DOWN = {
+    'TB': ('GB', 1000), 'GB': ('MB', 1000), 'MB': ('KB', 1000), 'KB': ('B', 1000),
+    'TiB': ('GiB', 1024), 'GiB': ('MiB', 1024), 'MiB': ('KiB', 1024), 'KiB': ('B', 1024),
+}
 PUBLIC_DIRS = ('bin', 'lib', 'docker', 'docs', 'tests', '.github')
 PUBLIC_FILES = ('README.md', 'GUIA-RAPIDO.md', 'CONTRIBUTING.md', 'LICENSE',
                 '.gitignore', '.gitattributes', 'setup.sh', 'config.example.json',
@@ -124,6 +136,64 @@ def validate_env(data):
         name(mount['alias'])
         if not Path(mount['source']).is_absolute():
             fail('Montagens precisam de caminhos absolutos.')
+    if 'docker_build_cache_limit' in data:
+        dind_cache_limit(data)
+
+
+def normalize_size(value, label='Tamanho', allow_zero=False):
+    """Validate and normalize a Docker byte-size string (e.g., 10GB, 512MiB)."""
+    if not isinstance(value, str):
+        fail(f'{label} inválido: informe um texto como 10GB ou 512MiB.')
+    text = value.strip()
+    if allow_zero and SIZE_ZERO_RE.fullmatch(text):
+        return '0B'
+    match = SIZE_RE.fullmatch(text)
+    if not match:
+        fail(f'{label} inválido: use inteiro positivo seguido de B, KB, MB, GB, TB, KiB, MiB, GiB ou TiB.')
+    return match.group(1) + SIZE_UNIT_MAP[match.group(2).lower()]
+
+
+def dind_cache_limit(cfg):
+    """Return normalized BuildKit GC limit for DinD, or None when explicitly disabled."""
+    raw = cfg.get('docker_build_cache_limit', DEFAULT_DIND_CACHE_LIMIT)
+    if raw is None:
+        return DEFAULT_DIND_CACHE_LIMIT
+    if raw is False or (isinstance(raw, str) and raw.strip().lower() in ('off', 'false', '0', '0b')):
+        return None
+    if isinstance(raw, bool):
+        fail('Limite de cache DinD inválido: use um tamanho como "10GB" ou "off".')
+    return normalize_size(raw, 'Limite de cache DinD')
+
+
+def halve_size(spec):
+    """Compute half of a normalized size string for stale-cache GC policy."""
+    match = SIZE_RE.fullmatch(spec)
+    num, unit = int(match.group(1)), match.group(2)
+    if num % 2 == 0:
+        return f'{num // 2}{unit}'
+    if unit in SIZE_STEP_DOWN:
+        next_unit, factor = SIZE_STEP_DOWN[unit]
+        return f'{(num * factor) // 2}{next_unit}'
+    return f'{max(1, num // 2)}{unit}'
+
+
+def dind_daemon_config(cfg):
+    """Build DinD daemon.json payload for BuildKit garbage collection, if enabled."""
+    limit = dind_cache_limit(cfg)
+    if limit is None:
+        return None
+    return {
+        'builder': {
+            'gc': {
+                'enabled': True,
+                'defaultKeepStorage': limit,
+                'policy': [
+                    {'keepStorage': halve_size(limit), 'filter': ['unused-for=168h']},
+                    {'keepStorage': limit, 'all': True},
+                ],
+            }
+        }
+    }
 
 
 def active_profiles(env):
@@ -154,8 +224,10 @@ def ensure_profile(cli, profile):
 
 
 def ensure_dirs():
-    for directory in ('vault/shared/bin', 'vault/shared/skills', 'vault/_state',
-                      'vault/_local', 'vault/_history', 'workspaces/_transfer', 'backups'):
+    for directory in ('vault/shared/bin', 'vault/shared/skills',
+                      'vault/shared/cache/uv', 'vault/shared/cache/pip', 'vault/shared/cache/npm',
+                      'vault/_state', 'vault/_local', 'vault/_history',
+                      'workspaces/_transfer', 'backups'):
         (ROOT / directory).mkdir(parents=True, exist_ok=True)
     for env in env_names():
         (ROOT / 'workspaces' / env).mkdir(parents=True, exist_ok=True)
@@ -188,20 +260,31 @@ def compose_model(env):
             **({'DEV_COMPAT_HOME': cfg['compat_home']} if cfg.get('compat_home') else {})},
         'tty': True, 'stdin_open': True,
     }
+    daemon_env = {'DOCKER_TLS_CERTDIR': '', 'DOCKER_HOST': DIND_SOCKET}
+    daemon_cfg = dind_daemon_config(cfg)
+    if daemon_cfg is not None:
+        daemon_env['DEV_DIND_DAEMON_CONFIG'] = json.dumps(daemon_cfg, separators=(',', ':'))
     daemon = {
         'image': 'docker:29-dind', 'container_name': cname + '-docker',
         'hostname': (cname + '-docker')[:63], 'privileged': True, 'restart': 'unless-stopped',
-        'environment': {'DOCKER_TLS_CERTDIR': ''},
-        'command': ['dockerd', '--host=unix:///run/dev-docker/docker.sock', '--group=docker'],
+        'environment': daemon_env,
+        'command': ['dockerd', f'--host={DIND_SOCKET}', '--group=docker'],
         'volumes': projects + [
             {'type': 'volume', 'source': 'docker-data', 'target': '/var/lib/docker'},
             {'type': 'volume', 'source': 'docker-socket', 'target': '/run/dev-docker'}],
-        'healthcheck': {'test': ['CMD', 'docker', '--host=unix:///run/dev-docker/docker.sock', 'info'],
+        'healthcheck': {'test': ['CMD', 'docker', f'--host={DIND_SOCKET}', 'info'],
                         'interval': '2s', 'timeout': '5s', 'retries': 30, 'start_period': '10s'},
         'ports': [{'target': 3000 + i, 'published': str(cfg['port_start'] + i),
                    'host_ip': '127.0.0.1', 'protocol': 'tcp'} for i in range(6)] + [
                       {'target': 8080, 'published': str(cfg['web_port']), 'host_ip': '127.0.0.1', 'protocol': 'tcp'}]
     }
+    if daemon_cfg is not None:
+        daemon['entrypoint'] = [
+            '/bin/sh', '-c',
+            'mkdir -p /etc/docker && printf "%s\\n" "$DEV_DIND_DAEMON_CONFIG" > /etc/docker/daemon.json '
+            '&& exec /usr/local/bin/dockerd-entrypoint.sh "$@"',
+            'docker-entrypoint',
+        ]
     model = {'name': cname, 'services': {'dev': dev, 'docker': daemon},
              'volumes': {'docker-data': {}, 'docker-socket': {}}}
     if cfg.get('subnet'):
@@ -227,12 +310,23 @@ def docker_ready():
     execute(['docker', 'info'], capture=True, stderr=subprocess.DEVNULL)
 
 
-def running(env):
+def capture_optional(args):
+    """Run a subprocess safely, returning (returncode, stdout, stderr) without raising."""
     try:
-        return execute(['docker', 'inspect', '-f', '{{.State.Running}}', container_name(env)],
-                       capture=True, stderr=subprocess.DEVNULL) == 'true'
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        return False
+        result = subprocess.run([str(a) for a in args], capture_output=True, text=True)
+        return result.returncode, result.stdout.strip(), result.stderr.strip()
+    except OSError as error:
+        return 127, '', str(error)
+
+
+def container_is_running(cname):
+    """Return True if a Docker container with the given name is running."""
+    rc, out, _ = capture_optional(['docker', 'inspect', '-f', '{{.State.Running}}', cname])
+    return rc == 0 and out == 'true'
+
+
+def running(env):
+    return container_is_running(container_name(env))
 
 
 def build(extra=()):
@@ -291,7 +385,8 @@ def new_env(env, base=None, profiles=None, port_start=None, web_port=None):
                          and p not in range(port_start or 0, (port_start or 0) + 6)
                          and port_available(p)), None)
     data = {'name': env, 'profiles': inherited, 'port_start': port_start,
-            'web_port': web_port, 'subnet': None, 'mounts': []}
+            'web_port': web_port, 'subnet': None,
+            'docker_build_cache_limit': DEFAULT_DIND_CACHE_LIMIT, 'mounts': []}
     validate_env(data)
     selected = set(range(port_start, port_start + 6)) | {web_port}
     if selected & busy or not all(port_available(p) for p in selected):
@@ -900,6 +995,310 @@ def encrypted(action, path):
             restore(tarpath)
 
 
+def format_bytes(num_bytes):
+    """Format a byte count using decimal SI units matching Docker CLI output."""
+    value = float(num_bytes)
+    for unit in ('B', 'KB', 'MB', 'GB', 'TB'):
+        if value < 1000 or unit == 'TB':
+            return f'{int(value)} B' if unit == 'B' else f'{value:.1f} {unit}'
+        value /= 1000
+
+
+def dir_size(path):
+    """Return actual disk usage in bytes under path without following symlinks."""
+    root = Path(path)
+    if not root.exists() or root.is_symlink():
+        return 0
+    total = 0
+    seen_inodes = set()
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            st = entry.stat(follow_symlinks=False)
+                            if st.st_nlink > 1:
+                                key = (st.st_dev, st.st_ino)
+                                if key in seen_inodes:
+                                    continue
+                                seen_inodes.add(key)
+                            total += st.st_blocks * 512 if hasattr(st, 'st_blocks') else st.st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def parse_docker_df(output):
+    """Parse line-delimited JSON objects emitted by `docker system df --format '{{json .}}'`."""
+    items = []
+    for line in output.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        row = json.loads(line)
+        items.append({
+            'type': row.get('Type', ''),
+            'total_count': row.get('TotalCount', ''),
+            'active': row.get('Active', ''),
+            'size': row.get('Size', ''),
+            'reclaimable': row.get('Reclaimable', ''),
+        })
+    return items
+
+
+def dind_disk_report(env):
+    """Collect read-only Docker disk usage inside an environment's DinD daemon."""
+    dind = container_name(env) + '-docker'
+    if not container_is_running(dind):
+        return {'running': False, 'df': [], 'stopped_containers': [], 'dangling_images': 0}
+    base = ['docker', 'exec', dind, 'docker', '-H', DIND_SOCKET]
+    rc, df_out, _ = capture_optional([*base, 'system', 'df', '--format', '{{json .}}'])
+    _, stopped_out, _ = capture_optional(
+        [*base, 'ps', '-a', '--filter', 'status=created', '--filter', 'status=exited', '--format', '{{.Names}}'])
+    _, dangling_out, _ = capture_optional([*base, 'image', 'ls', '-f', 'dangling=true', '-q'])
+    stopped = [line for line in stopped_out.splitlines() if line.strip()]
+    dangling = [line for line in dangling_out.splitlines() if line.strip()]
+    return {
+        'running': rc == 0,
+        'df': parse_docker_df(df_out) if rc == 0 else [],
+        'stopped_containers': stopped,
+        'dangling_images': len(dangling),
+    }
+
+
+def container_deep_report(env):
+    """Collect writable-layer and internal directory usage for a running dev container."""
+    cname = container_name(env)
+    if not container_is_running(cname):
+        return None
+    rc_sz, size_out, _ = capture_optional(
+        ['docker', 'ps', '-a', '--filter', f'name=^/{cname}$', '--size', '--format', '{{.Size}}'])
+    _, du_out, _ = capture_optional(['docker', 'exec', cname, 'sh', '-c', 'du -skx /tmp "$HOME" 2>/dev/null || true'])
+    paths = {}
+    for line in du_out.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            paths[parts[1]] = int(parts[0]) * 1024
+    return {
+        'docker_size': size_out if rc_sz == 0 and size_out else None,
+        'paths_bytes': paths,
+    }
+
+
+def host_docker_report(deep=False):
+    """Collect host Docker summary without mutating state."""
+    rc_vol, vol_out, _ = capture_optional(['docker', 'volume', 'ls', '-q', '-f', 'dangling=true'])
+    dangling_volumes = len([line for line in vol_out.splitlines() if line.strip()]) if rc_vol == 0 else None
+    df_items = []
+    if deep:
+        rc_df, df_out, _ = capture_optional(['docker', 'system', 'df', '--format', '{{json .}}'])
+        if rc_df == 0:
+            df_items = parse_docker_df(df_out)
+    return {'dangling_volumes': dangling_volumes, 'df': df_items}
+
+
+def disk(args):
+    """Report disk consumption across host filesystem, vault, workspaces and DinD daemons."""
+    parser = argparse.ArgumentParser(prog='dev-ctl disk',
+                                     description='Inspeciona uso de disco sem alterar arquivos ou containers')
+    parser.add_argument('target', nargs='?', default='all', help='Ambiente ou all')
+    parser.add_argument('--json', action='store_true', dest='as_json', help='Saída estruturada em JSON')
+    parser.add_argument('--deep', action='store_true',
+                        help='Incluir camada gravável dos containers e resumo completo do Docker no host')
+    opts = parser.parse_args(args)
+    settings()
+    targets = env_names() if opts.target == 'all' else [name(opts.target)]
+    for env in targets:
+        env_config(env)
+    usage = shutil.disk_usage(ROOT)
+    vault_root = ROOT / 'vault'
+    report = {
+        'root': str(ROOT),
+        'host_disk': {
+            'total_bytes': usage.total,
+            'used_bytes': usage.used,
+            'free_bytes': usage.free,
+            'used_percent': round(usage.used * 100 / usage.total, 1) if usage.total else 0.0,
+        },
+        'vault': {
+            'total_bytes': dir_size(vault_root),
+            'shared_bytes': dir_size(vault_root / 'shared'),
+            'shared_cache_bytes': dir_size(vault_root / 'shared/cache'),
+            'shared_extensions_bytes': dir_size(vault_root / 'shared/vscode-extensions'),
+            'local_bytes': dir_size(vault_root / '_local'),
+            'profiles_bytes': {cli: dir_size(vault_root / cli) for cli in CLIS},
+        },
+        'host_docker': host_docker_report(deep=opts.deep),
+        'environments': [],
+    }
+    for env in targets:
+        cfg = env_config(env)
+        entry = {
+            'name': env,
+            'container': container_name(env),
+            'running': running(env),
+            'dind_cache_limit': dind_cache_limit(cfg) or 'off',
+            'workspace_bytes': dir_size(ROOT / 'workspaces' / env),
+            'local_bytes': dir_size(vault_root / '_local' / env),
+            'history_bytes': dir_size(vault_root / '_history' / env),
+            'dind': dind_disk_report(env),
+        }
+        if opts.deep:
+            entry['container_layers'] = container_deep_report(env)
+        report['environments'].append(entry)
+    if opts.as_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return
+    hd = report['host_disk']
+    print(f"Disco do host ({report['root']}): {format_bytes(hd['used_bytes'])} / "
+          f"{format_bytes(hd['total_bytes'])} ({hd['used_percent']}%, livre: {format_bytes(hd['free_bytes'])})")
+    v = report['vault']
+    print(f"Cofre (vault/): {format_bytes(v['total_bytes'])} "
+          f"[shared: {format_bytes(v['shared_bytes'])}, cache: {format_bytes(v['shared_cache_bytes'])}, "
+          f"extensões: {format_bytes(v['shared_extensions_bytes'])}, _local: {format_bytes(v['local_bytes'])}]")
+    prof_summary = ', '.join(f'{cli}: {format_bytes(sz)}' for cli, sz in v['profiles_bytes'].items())
+    print(f"  Perfis: {prof_summary}")
+    hdock = report['host_docker']
+    if hdock['dangling_volumes'] is not None:
+        print(f"Docker do host: {hdock['dangling_volumes']} volume(s) sem vínculo")
+    for row in hdock['df']:
+        print(f"  {row['type']}: {row['size']} (total={row['total_count']}, ativos={row['active']}, liberável={row['reclaimable']})")
+    if not report['environments']:
+        print('Nenhum ambiente configurado.')
+    for env_item in report['environments']:
+        state_label = 'rodando' if env_item['running'] else 'parado'
+        print(f"\n[{env_item['name']}] ({state_label}, limite cache DinD: {env_item['dind_cache_limit']})")
+        print(f"  workspace: {format_bytes(env_item['workspace_bytes'])} | "
+              f"_local: {format_bytes(env_item['local_bytes'])} | history: {format_bytes(env_item['history_bytes'])}")
+        dind = env_item['dind']
+        if dind['running']:
+            for row in dind['df']:
+                print(f"  DinD {row['type']}: {row['size']} (total={row['total_count']}, ativos={row['active']}, liberável={row['reclaimable']})")
+            if dind['stopped_containers']:
+                print(f"  Aviso: {len(dind['stopped_containers'])} container(s) parados/criados no DinD "
+                      f"({', '.join(dind['stopped_containers'][:5])}); podem reter imagens e cache.")
+            if dind['dangling_images']:
+                print(f"  Aviso: {dind['dangling_images']} imagem(ns) <none> no DinD.")
+        else:
+            print('  DinD: daemon parado/indisponível')
+        clayers = env_item.get('container_layers')
+        if clayers:
+            if clayers['docker_size']:
+                print(f"  Camada gravável container: {clayers['docker_size']}")
+            if clayers['paths_bytes']:
+                parts = ', '.join(f'{p}: {format_bytes(sz)}' for p, sz in clayers['paths_bytes'].items())
+                print(f"  Pastas internas: {parts}")
+    if not opts.deep:
+        print('\nDica: use --deep para inspecionar a camada gravável (/tmp e home) dos containers e o Docker do host.')
+
+
+def run_prune_step(label, cmd, dry_run):
+    """Execute or preview a single cleanup command."""
+    if dry_run:
+        print(f'[dry-run] {label}: ' + ' '.join(shlex.quote(str(part)) for part in cmd))
+        return
+    print(f'-> {label}')
+    execute(cmd)
+
+
+def prune(args):
+    """Clean build caches, dangling resources and package caches safely without restarting environments."""
+    parser = argparse.ArgumentParser(prog='dev-ctl prune',
+                                     description='Limpa build cache DinD, imagens órfãs e caches de pacotes sem reiniciar ambientes')
+    parser.add_argument('target', nargs='?', default='all', help='Ambiente ou all')
+    parser.add_argument('--dind', action='store_true', help='Limpar build cache e imagens órfãs no DinD')
+    parser.add_argument('--caches', action='store_true', help='Limpar caches de uv, pip e npm nos containers ativos')
+    parser.add_argument('--host', action='store_true', help='Limpar imagens órfãs no Docker do host')
+    parser.add_argument('--all', action='store_true', dest='include_all',
+                        help='Remover também imagens nomeadas sem uso e containers parados no DinD (requer confirmação)')
+    parser.add_argument('--stopped-containers', action='store_true',
+                        help='Remover containers parados ou criados no DinD (requer confirmação)')
+    parser.add_argument('--volumes', action='store_true',
+                        help='Remover volumes sem uso no escopo selecionado (requer confirmação)')
+    parser.add_argument('--reserved-space', '--keep-storage', dest='reserved_space',
+                        help='Espaço mínimo a manter no build cache DinD (ex.: 5GB)')
+    parser.add_argument('--dry-run', action='store_true', help='Exibir comandos sem executá-los')
+    parser.add_argument('-y', '--yes', action='store_true', help='Confirmar ações destrutivas sem prompt')
+    opts = parser.parse_args(args)
+    settings()
+    if opts.reserved_space is not None:
+        opts.reserved_space = normalize_size(opts.reserved_space, 'Espaço reservado', allow_zero=True)
+    if not (opts.dind or opts.caches or opts.host):
+        opts.dind = True
+        opts.caches = True
+    elif opts.target != 'all' and not (opts.dind or opts.caches):
+        opts.dind = True
+        opts.caches = True
+    targets = env_names() if opts.target == 'all' else [name(opts.target)]
+    for env in targets:
+        env_config(env)
+    destructive = []
+    if opts.include_all:
+        destructive.append('remover TODAS as imagens sem container associado e containers parados (--all)')
+    elif opts.stopped_containers:
+        destructive.append('remover containers parados/criados no DinD (--stopped-containers)')
+    if opts.volumes:
+        destructive.append('remover volumes sem uso (--volumes)')
+    if destructive and not opts.dry_run and not opts.yes:
+        if not sys.stdin.isatty():
+            fail('Ação destrutiva sem terminal interativo; revise com --dry-run ou confirme com --yes.')
+        print('Esta operação irá: ' + '; '.join(destructive) + '.')
+        if input('Confirmar limpeza? [s/N] ').strip().lower() != 's':
+            print('Cancelado.')
+            return
+    if not opts.dry_run and (opts.dind or opts.caches or opts.host):
+        docker_ready()
+    if not targets and not opts.host:
+        print('Nenhum ambiente configurado.')
+        return
+    for env in targets:
+        cname = container_name(env)
+        dind = cname + '-docker'
+        if opts.dind:
+            if not opts.dry_run and not container_is_running(dind):
+                print(f'{env}: daemon DinD parado; ignorado.')
+            else:
+                base = ['docker', 'exec', dind, 'docker', '-H', DIND_SOCKET]
+                if opts.stopped_containers or opts.include_all:
+                    run_prune_step(f'{env} DinD containers parados', [*base, 'container', 'prune', '-f'], opts.dry_run)
+                img_flags = ['-af'] if opts.include_all else ['-f']
+                run_prune_step(f'{env} DinD imagens', [*base, 'image', 'prune', *img_flags], opts.dry_run)
+                builder_cmd = [*base, 'builder', 'prune', '-af']
+                if opts.reserved_space:
+                    builder_cmd += ['--reserved-space', opts.reserved_space]
+                run_prune_step(f'{env} DinD build cache', builder_cmd, opts.dry_run)
+                if opts.volumes:
+                    run_prune_step(f'{env} DinD volumes', [*base, 'volume', 'prune', '-f'], opts.dry_run)
+        if opts.caches:
+            if not opts.dry_run and not container_is_running(cname):
+                print(f'{env}: container parado; ignorando limpeza de caches internos.')
+            else:
+                uv_cmd = 'uv cache clean' if opts.include_all else 'uv cache prune'
+                script = (
+                    f'command -v uv >/dev/null 2>&1 && {uv_cmd} || true; '
+                    'command -v python3 >/dev/null 2>&1 && python3 -m pip cache purge || true; '
+                    'command -v npm >/dev/null 2>&1 && npm cache clean --force || true'
+                )
+                run_prune_step(f'{env} caches de pacotes (uv/pip/npm)',
+                               ['docker', 'exec', cname, 'bash', '-lc', script], opts.dry_run)
+    if opts.host:
+        img_flags = ['-af'] if opts.include_all else ['-f']
+        run_prune_step('host Docker imagens', ['docker', 'image', 'prune', *img_flags], opts.dry_run)
+        if opts.volumes:
+            run_prune_step('host Docker volumes', ['docker', 'volume', 'prune', '-f'], opts.dry_run)
+    if opts.dry_run:
+        print('Simulação concluída (--dry-run): nenhuma alteração aplicada.')
+
+
 def status(as_json=False):
     data = {'root': str(ROOT), 'environments': []}
     for env in env_names():
@@ -946,6 +1345,8 @@ def main(argv=None):
   unmount AMBIENTE APELIDO|PASTA       Remover montagem
   mounts [AMBIENTE]                    Listar montagens
   status [--json]                     Descoberta sem alterar arquivos
+  disk [AMBIENTE|all] [--json] [--deep]  Inspecionar uso de disco
+  prune [AMBIENTE|all] [opções]       Limpar cache DinD, órfãos e caches de pacotes
   profile add CLI PERFIL              Criar perfil (claude|codex|agy|gh)
   profile list                       Listar perfis
   switch AMBIENTE CLI PERFIL          Seleção persistente
@@ -972,6 +1373,10 @@ def main(argv=None):
         return setup(args)
     if action == 'status':
         return status('--json' in args)
+    if action == 'disk':
+        return disk(args)
+    if action == 'prune':
+        return prune(args)
     if action == 'build':
         return build(args)
     if action in ('install-alias', 'install-commands'):
@@ -1063,7 +1468,7 @@ def main(argv=None):
     env_config(env)
     if action == 'env':
         sub = args.pop(0) if args else 'enter'
-        known = ('up', 'down', 'restart', 'enter', 'code', 'mount', 'unmount', 'mounts', 'switch', 'run', 'pkg', 'status', 'help', '--help', '-h')
+        known = ('up', 'down', 'restart', 'enter', 'code', 'mount', 'unmount', 'mounts', 'switch', 'run', 'pkg', 'status', 'disk', 'prune', 'help', '--help', '-h')
         return main([sub, env, *args] if sub in known else ['enter', env, sub, *args])
     if action == 'with-env':
         return host_command(env, args)
