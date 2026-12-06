@@ -238,3 +238,20 @@ A seleção de ambiente depende do comando:
 `dev-ctl run AMBIENTE COMANDO ...` não aloca TTY nem mantém stdin interativo. Use-o para versões, consultas e automações. Para o terminal interativo do agy e outras CLIs, use `dev-ctl enter AMBIENTE` e execute a ferramenta ali. No host, `cli-run` aloca terminal quando a própria chamada está em um terminal interativo.
 
 A criação e remoção de ambientes atualizam os comandos instalados. `dev-ctl install-commands` pode ser usado para reparo. A migração da estrutura antiga está no [guia específico](MIGRAR-INSTALACAO-ANTIGA.md).
+
+### Integrar aplicativos gráficos do host via `with-env` (ex.: Blender MCP)
+
+Ferramentas gráficas executadas no computador (como o Blender com servidor MCP em `localhost:9876`) escutam no loopback do host, fora da rede em ponte dos containers. Para usar o Claude Code com o perfil de um ambiente acessando diretamente o `localhost` do computador, execute no host via `with-env`:
+
+```bash
+# Exemplo com o servidor oficial do Blender Lab (Blender 5.1+):
+uv tool install --from "git+https://projects.blender.org/lab/blender_mcp.git#subdirectory=mcp" blender-mcp
+with-env trabalho claude mcp add -s user blender -- "$HOME/.local/bin/blender-mcp"
+with-env trabalho claude
+```
+
+Observações:
+
+- Se quiser habilitar o servidor apenas em um projeto específico em vez do perfil inteiro, omita `-s user` e execute `claude mcp add` dentro da pasta desse projeto.
+- Como o executável fica em `~/.local/bin/` no host, o MCP configurado assim funciona ao rodar `with-env AMBIENTE claude` no host; dentro dos containers esse binário não existirá, a menos que também seja instalado ali.
+- Em instalações Flatpak do Blender (`org.blender.Blender`), um wrapper `~/.local/bin/blender` (`exec flatpak run org.blender.Blender "$@"`) garante que operações em segundo plano do `blender-mcp` encontrem o comando `blender`.
