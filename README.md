@@ -101,6 +101,17 @@ Ferramentas adicionais e MCPs podem ser instalados por cada usuário; não são 
 
 Após alterar a imagem ou os scripts em `docker/`, use `dev-ctl build` e depois `dev-ctl up all`. Construir não substitui os containers em execução. As ferramentas persistidas no cofre podem prevalecer sobre as versões da imagem.
 
+## MCPs, skills e configurações dos clientes
+
+- **Configurações por perfil ficam isoladas em `vault/`**: `vault/claude/<perfil>/`, `vault/codex/<perfil>/config.toml` e `vault/agy/<perfil>/.gemini/config/mcp_config.json` não são copiados do host. Ao alterar arquivos de configuração ou atualizar ferramentas, abra uma nova sessão (ou recarregue o MCP) para refletir a mudança.
+- **Codex e caminhos do container (`trust_level = "trusted"`)**: o Codex só carrega `.codex/config.toml` de um projeto se o caminho exato da pasta estiver marcado como confiável no `config.toml` do perfil (`vault/codex/<perfil>/config.toml`). Caminhos confiados no host (`/home/...`) não valem dentro do container (`/workspace/...` e `/ext/...`); quem usa o mesmo perfil com `with-env` no host e dentro do container precisa confiar ambos os caminhos.
+- **Claude Code**: projetos com `.mcp.json` ficam aguardando aprovação na primeira execução interativa (`Pending approval` em `claude mcp list`). Regras de proteção de arquivos sensíveis (`settings.json`) são configuradas por perfil em `vault/claude/<perfil>/settings.json`.
+- **Antigravity (`agy`)**: lê MCPs globais em `vault/agy/<perfil>/.gemini/config/mcp_config.json` (e `settings.json`).
+- **Skills persistentes vs. camada efêmera do container**: `vault/shared/skills/<nome>/` + `dev-pkg sync-skills` cria links persistentes em todos os perfis Claude e Codex. Já diretórios de usuário fora de `/vault/` (como `~/.agents/skills` e `~/.copilot/skills`) ficam na camada gravável do container e são perdidos se o container for recriado.
+- **Store e `stdin` com `dev-ctl run`**: `vault/shared/home-links.json` pode ligar caminhos comuns (como `.config/n8n-agent` e `.n8n-agent`) para `vault/shared/` entre containers, mantendo um store separado do host. Como `dev-ctl run` executa `docker exec` sem `-i`, comandos que leem dados por `stdin` devem usar `docker exec -i <container> ...` ou rodar em `dev-ctl enter`.
+
+Detalhes de pacotes, migração de store e configuração por cliente em [atualização e MCP do n8n-agent](docs/N8N-AGENT-ATUALIZACAO.md) e no [guia completo](docs/GUIA-COMPLETO-DE-USO.md#7-pacotes-runtimes-e-skills).
+
 ## Dados e limites do isolamento
 
 `vault/`, ambientes gerados, `workspaces/` e `backups/` são locais e ignorados pelo Git. A publicação contém apenas código, exemplos e documentação. `export-kit` gera um pacote **público sem contas**; `backup` gera um pacote **privado com credenciais**.

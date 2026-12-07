@@ -128,6 +128,40 @@ Se houver uma instalação local do pacote novo, remova-a com `dev-pkg pessoal l
 
 Feche e reabra os clientes/agentes que mantêm o servidor MCP em execução. Atualizar os arquivos não reinicia um processo MCP já aberto. Faça a atualização compartilhada fora de operações ativas da ferramenta.
 
+## Configurar MCPs, skills e store nos ambientes
+
+### Store compartilhado e entrada por `stdin`
+
+- `vault/shared/home-links.json` mapeia `.config/n8n-agent` para `/vault/shared/n8n-agent/config` e `.n8n-agent` para `/vault/shared/n8n-agent/home`. Esse store é separado do `~/.config/n8n-agent` do computador: após atualizar o `n8n-agent-mcp`, rode `project migrate --apply --include-personal-store` também dentro dos containers (sobre `/workspace` e `/ext/...`) para migrar e vincular os registros do store do `dev-envs` (o diretório deve ficar com permissão `0700` e o `credentials.json` com `0600`).
+- `dev-ctl run` executa `docker exec` sem `-i` (sem `stdin`). Para comandos que leem segredos por `stdin` (como `project credentials ... set --api-key-stdin`), execute dentro de `dev-ctl enter` ou use `docker exec -i`:
+
+```bash
+printf '%s' "$CHAVE_N8N" | docker exec -i dev-envs-<id>-<ambiente> \
+  n8n-agent project credentials --root /workspace/meu-projeto set --instance NOME --host URL --api-key-stdin --no-link
+```
+
+### Codex (`vault/codex/<perfil>/config.toml`)
+
+- O Codex ignora `.codex/config.toml` de um projeto enquanto a pasta exata não tiver `trust_level = "trusted"` no `config.toml` do perfil ativo.
+- Caminhos confiados no host (`/home/usuario/...`) não servem dentro dos containers, porque lá o projeto é acessado por `/workspace/...` ou `/ext/...`. Confie também os caminhos de dentro do container em `vault/codex/<perfil>/config.toml` (e mantenha os caminhos do host se usar o mesmo perfil via `with-env`). Perfis diferentes (como `asimov-ensino`, `sotahtech` e `pessoal`) mantêm `config.toml` independentes.
+
+### Claude Code (`vault/claude/<perfil>/`)
+
+- Projetos com `.mcp.json` aparecem em `claude mcp list` como `Pending approval` até você aprovar o servidor na primeira execução interativa de `claude` na pasta.
+- Para impedir leitura/edição de segredos pelo agente (`--protect-secrets`), rode dentro do container (ou informando `CLAUDE_CONFIG_DIR=/vault/claude/<perfil>`):
+
+```bash
+dev-ctl run asimov bash -lc \
+  'CLAUDE_CONFIG_DIR=/vault/claude/asimov n8n-agent project register --root /workspace/meu-projeto --client claude --scope user --components none --protect-secrets --apply'
+```
+
+Executando dentro do container, o comando resolve o link `~/.config/n8n-agent` -> `/vault/shared/n8n-agent/config` e inclui os dois caminhos em `permissions.deny` e `sandbox.filesystem.denyRead`.
+
+### Antigravity (`agy`) e skills compartilhadas
+
+- O `agy` usa o perfil selecionado em `vault/agy/<perfil>/.gemini/`. Servidores MCP globais ficam em `config/mcp_config.json` (e `settings.json`) dentro desse diretório, e skills em `skills/`. Configurações do `~/.gemini/` do host não são herdadas automaticamente.
+- Para compartilhar skills entre perfis Claude e Codex de forma persistente, coloque a pasta em `vault/shared/skills/n8n-agent/` e rode `dev-pkg sync-skills`. Registros feitos diretamente em `~/.agents/skills/` ou `~/.copilot/skills/` ficam na camada gravável do container e precisam ser reaplicados se o container for recriado.
+
 ## Comandos dentro do container
 
 O wrapper `dev-pkg` existe tanto no host quanto no container. Dentro do container, não inclua o nome do ambiente:

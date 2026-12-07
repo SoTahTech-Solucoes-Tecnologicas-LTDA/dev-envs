@@ -151,9 +151,11 @@ Os caches de `uv`, `pip` e `npm` são direcionados para `vault/shared/cache` (co
 
 Pacotes `apt` instalados manualmente desaparecem ao recriar containers. Para persistir sua seleção, altere o Dockerfile e reconstrua. Binários e runtimes do host não são copiados para o container; isso evita dependência da arquitetura e de caminhos da máquina anterior.
 
-Para compartilhar skills compatíveis, coloque cada pasta em `vault/shared/skills/<nome>` e execute `dev-pkg sync-skills`. A sincronização cria links para perfis Claude e Codex já existentes e também é executada na inicialização dos containers; a descoberta de skills ainda depende da versão de cada ferramenta. Plugins, MCPs e servidores adicionais são configurados pelo usuário em seus perfis. Nenhum servidor externo vem autenticado.
+Para compartilhar skills compatíveis, coloque cada pasta em `vault/shared/skills/<nome>` e execute `dev-pkg sync-skills`. A sincronização cria links para perfis Claude e Codex já existentes e também é executada na inicialização dos containers; a descoberta de skills ainda depende da versão de cada ferramenta. Pastas gravadas diretamente no `$HOME` do container fora de `/vault/` (como `~/.agents/skills` ou `~/.copilot/skills`) ficam na camada gravável e desaparecem ao recriar o container.
 
-O [guia do n8n-agent](N8N-AGENT-ATUALIZACAO.md) explica versões, tags, instalação compartilhada e testes do código local antes de publicar.
+Plugins, MCPs e servidores adicionais são configurados pelo usuário em seus perfis (`vault/claude/<perfil>/`, `vault/codex/<perfil>/config.toml` e `vault/agy/<perfil>/.gemini/config/mcp_config.json`) ou nos arquivos de cada projeto. Nenhum servidor externo vem autenticado. No Codex, lembre-se de que configurações de projeto (`.codex/config.toml`) só são carregadas quando o caminho exato usado naquele ambiente (`/workspace/...` ou `/ext/...` dentro do container, separado do caminho do host usado por `with-env`) está marcado como `trust_level = "trusted"` no `config.toml` do perfil.
+
+O [guia do n8n-agent](N8N-AGENT-ATUALIZACAO.md) explica versões, tags, instalação compartilhada, configuração de MCPs por cliente e testes do código local antes de publicar.
 
 ## 8. Docker dentro do ambiente
 
