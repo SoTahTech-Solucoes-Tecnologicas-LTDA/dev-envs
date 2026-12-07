@@ -9,5 +9,6 @@
   "port_start": 3100,
   "web_port": 8081,
   "subnet": null,
+  "docker_build_cache_limit": "10GB",
   "mounts": []
 }

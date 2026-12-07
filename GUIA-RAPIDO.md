@@ -63,6 +63,12 @@ dev-ctl update-cli all
 dev-ctl build
 dev-ctl up all
 
+# Disco e limpeza segura (sem reiniciar ambientes).
+dev-ctl disk                       # Resumo de host, cofre, workspaces e DinD
+dev-ctl disk --deep                # Inclui camada gravável dos containers e Docker do host
+dev-ctl prune --dry-run            # Simula limpeza de cache DinD, <none> e caches uv/pip/npm
+dev-ctl prune trabalho             # Limpa build cache, imagens <none> e caches de pacotes
+
 # Parar e voltar depois: dados preservados.
 dev-ctl down all
 dev-ctl up all

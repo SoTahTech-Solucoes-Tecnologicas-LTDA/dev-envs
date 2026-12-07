@@ -24,7 +24,8 @@ mkdir -p "${local_base}/local/bin" "${local_base}/local/share/uv/tools" \
     "${local_base}/n/bin" "${local_base}/vscode-server" \
     "${VAULT_ROOT}/shared/bin" "${VAULT_ROOT}/shared/npm-global/bin" \
     "${VAULT_ROOT}/shared/skills" "${VAULT_ROOT}/shared/vscode-extensions" \
-    "${VAULT_ROOT}/_history/${ENV_NAME}"
+    "${VAULT_ROOT}/shared/cache/uv" "${VAULT_ROOT}/shared/cache/pip" \
+    "${VAULT_ROOT}/shared/cache/npm" "${VAULT_ROOT}/_history/${ENV_NAME}"
 dev_link "${local_base}/local" "${DEV_HOME}/.local"
 dev_link "${local_base}/vscode-server" "${DEV_HOME}/.vscode-server"
 dev_link "${VAULT_ROOT}/shared/vscode-extensions" "${local_base}/vscode-server/extensions"

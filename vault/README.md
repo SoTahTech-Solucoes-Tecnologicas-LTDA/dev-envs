@@ -7,8 +7,8 @@ Esta pasta é criada automaticamente, sem credenciais prévias. Todo o conteúdo
 - `agy/<perfil>/.gemini`: configuração e autenticação Antigravity CLI.
 - `gh/<perfil>`: GitHub CLI e `.gitconfig` do perfil.
 - `ssh/<perfil>`: chave dedicada e arquivos SSH desse perfil.
-- `shared`: binários, pacotes e skills compartilhados.
-- `_local/<ambiente>`: runtimes, pacotes e VS Code Server por ambiente.
+- `shared`: binários, pacotes, caches compartilhados (`shared/cache/{uv,pip,npm}`) e skills compartilhados.
+- `_local/<ambiente>`: runtimes (`n`, `cargo`, `rustup`), pacotes e VS Code Server por ambiente.
 - `_state/<ambiente>.env`: associação persistente dos perfis.
 - `_history/<ambiente>`: histórico de Bash por ambiente.
 

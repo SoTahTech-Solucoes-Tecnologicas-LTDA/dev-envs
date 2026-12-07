@@ -120,6 +120,10 @@ ENV CLAUDE_CONFIG_DIR=/home/vscode/.claude
 ENV CODEX_HOME=/home/vscode/.codex
 ENV GH_CONFIG_DIR=/home/vscode/.config/gh
 ENV GIT_CONFIG_GLOBAL=/home/vscode/.gitconfig
+ENV UV_CACHE_DIR=/vault/shared/cache/uv
+ENV UV_LINK_MODE=copy
+ENV PIP_CACHE_DIR=/vault/shared/cache/pip
+ENV NPM_CONFIG_CACHE=/vault/shared/cache/npm
 
 USER vscode
 WORKDIR /workspace

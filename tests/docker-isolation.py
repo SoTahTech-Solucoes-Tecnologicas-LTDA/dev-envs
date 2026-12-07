@@ -49,6 +49,9 @@ def main():
                 projects.append(compose)
                 run(*compose, 'up', '-d', '--wait', '--wait-timeout', '180')
                 assert run('docker', 'exec', name, 'docker', 'info', '--format', '{{.Name}}') == name + '-docker'
+                assert run('docker', 'exec', name + '-docker', 'docker', 'info', '--format', '{{.Name}}') == name + '-docker'
+                daemon_cfg = json.loads(run('docker', 'exec', name + '-docker', 'cat', '/etc/docker/daemon.json'))
+                assert daemon_cfg['builder']['gc']['defaultKeepStorage'] == '10GB'
                 assert not run('docker', 'exec', name, 'docker', 'ps', '-aq')
                 assert run('docker', 'exec', name, 'id', '-u') == str(os.getuid())
                 for binary in ('node', 'npm', 'python3', 'uv', 'claude', 'codex', 'agy', 'gh', 'docker'):
@@ -72,7 +75,7 @@ def main():
             app.identity('one', 'Test Developer', 'dev@example.com')
             assert run('docker', 'exec', name, 'git', 'config', '--global', 'user.email') == 'dev@example.com'
             assert run('docker', 'exec', name, 'git', 'config', '--global', '--get-all', 'credential.https://github.com.helper') == '!gh auth git-credential'
-            run('docker', 'exec', name, 'bash', '-lc', 'test -d "$UV_TOOL_DIR"; test -d "$NPM_CONFIG_PREFIX"; command -v uv')
+            run('docker', 'exec', name, 'bash', '-lc', 'test -d "$UV_TOOL_DIR"; test -d "$NPM_CONFIG_PREFIX"; test "$UV_CACHE_DIR" = /vault/shared/cache/uv; test -d "$UV_CACHE_DIR"; command -v uv')
             # Exercise entrypoint persistence across a full dev-service recreation.
             run(*projects[0], 'up', '-d', '--force-recreate', '--no-deps', 'dev')
             for attempt in range(30):
