@@ -44,7 +44,7 @@ git push origin v0.2.0
 
 A tag `v0.2.0` deve apontar para o commit cujo `pyproject.toml` contém `0.2.0`. Criar uma Release no GitHub é opcional e serve para apresentar as notas e os artefatos. Publicar apenas uma branch não cria uma versão numerada automaticamente.
 
-O remote local pode usar um alias SSH específico da sua máquina. Para instalar dentro dos containers, use a URL HTTPS abaixo; se o repositório for privado, autentique o GitHub no ambiente que fará a instalação. Para comandos Git dentro do container em repositórios que usam aliases SSH no `remote`, mapeie o alias com `dev-ctl ssh-alias add` conforme [o guia de uso](GUIA-COMPLETO-DE-USO.md).
+O remote local pode usar um alias SSH específico da sua máquina. Como o repositório agora é privado, você pode instalar via **SSH** usando o alias configurado com `dev-ctl ssh-alias add` (ou no `~/.ssh/config` do host), no formato `git+ssh://git@<alias-ssh>/...` (exemplo: `github-pessoal`). **Atenção:** aliases SSH não funcionam com `https://` — use sempre `ssh://git@`. Para HTTPS, autentique o GitHub no ambiente que fará a instalação.
 
 ## Testar o código local antes de publicar
 
@@ -71,8 +71,17 @@ Para testar um artefato de `uv build`, substitua `/ext/n8n-agent-src` pelo camin
 Execute no host. Substitua `v0.2.0` pela tag que você realmente publicou:
 
 ```bash
+# Via SSH usando alias do ~/.ssh/config (ex.: github-pessoal) no container pessoal:
+dev-ctl run pessoal dev-pkg global uv install --force --reinstall --refresh \
+  'git+ssh://git@github-pessoal/SoTahTech-Solucoes-Tecnologicas-LTDA/n8n-agent-kit.git@main'
+
+# Ou por tag específica:
+dev-ctl run pessoal dev-pkg global uv install --force --reinstall --refresh \
+  'git+ssh://git@github-pessoal/SoTahTech-Solucoes-Tecnologicas-LTDA/n8n-agent-kit.git@v0.2.0'
+
+# Alternativa via HTTPS (exige autenticação GitHub configurada no ambiente):
 dev-pkg global uv install --force --reinstall --refresh \
-  'git+https://github.com/SoTahTech-Solucoes-Tecnologicas-LTDA/n8n-agent-mcp.git@v0.2.0'
+  'git+https://github.com/SoTahTech-Solucoes-Tecnologicas-LTDA/n8n-agent-kit.git@v0.2.0'
 ```
 
 - `global` seleciona `vault/shared/uv/tools` e os executáveis em `vault/shared/bin`.
@@ -90,8 +99,8 @@ dev-ctl run pessoal n8n-agent --help
 
 # Somente após validar que o novo pacote está instalado:
 dev-pkg global uv uninstall n8n-agent-tools
-dev-pkg global uv install --force --reinstall --refresh \
-  'git+https://github.com/SoTahTech-Solucoes-Tecnologicas-LTDA/n8n-agent-mcp.git@v0.2.0'
+dev-ctl run pessoal dev-pkg global uv install --force --reinstall --refresh \
+  'git+ssh://git@github-pessoal/SoTahTech-Solucoes-Tecnologicas-LTDA/n8n-agent-kit.git@v0.2.0'
 ```
 
 As configurações persistidas em `.config/n8n-agent` e `.n8n-agent` ficam fora dos ambientes Python da ferramenta. Preserve esses diretórios; não remova o cofre para atualizar o pacote. Se eles apontarem para `vault/shared/n8n-agent`, faça uma cópia privada separada: `dev-ctl backup` e `vault-encrypt` excluem toda a pasta `vault/shared`. Uma versão que alterar o formato desses dados pode exigir uma migração própria.
@@ -101,8 +110,8 @@ As configurações persistidas em `.config/n8n-agent` e `.n8n-agent` ficam fora 
 Para buscar o estado atual da branch padrão do GitHub:
 
 ```bash
-dev-pkg global uv install --force --reinstall --refresh \
-  'git+https://github.com/SoTahTech-Solucoes-Tecnologicas-LTDA/n8n-agent-mcp.git'
+dev-ctl run pessoal dev-pkg global uv install --force --reinstall --refresh \
+  'git+ssh://git@github-pessoal/SoTahTech-Solucoes-Tecnologicas-LTDA/n8n-agent-kit.git@main'
 ```
 
 Isso é útil em desenvolvimento, mas o código instalado pode mudar a cada execução. Para uso diário, prefira a tag. Ao publicar a próxima versão, repita a instalação com a nova tag. Não confie em `upgrade` para sair de uma tag fixa: informe a referência nova explicitamente.
@@ -170,7 +179,7 @@ O wrapper `dev-pkg` existe tanto no host quanto no container. Dentro do containe
 dev-pkg global uv list
 dev-pkg local uv list
 dev-pkg global uv install --force --reinstall --refresh \
-  'git+https://github.com/SoTahTech-Solucoes-Tecnologicas-LTDA/n8n-agent-mcp.git@v0.2.0'
+  'git+ssh://git@github-pessoal/SoTahTech-Solucoes-Tecnologicas-LTDA/n8n-agent-kit.git@v0.2.0'
 ```
 
 `dev-ctl update-cli all` atualiza as ferramentas de IA incluídas no projeto; não atualiza o n8n-agent. `dev-ctl build` também não substitui as ferramentas persistidas no cofre.
