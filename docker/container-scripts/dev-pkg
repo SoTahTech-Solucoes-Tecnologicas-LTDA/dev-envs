@@ -4,11 +4,20 @@ set -e
 source "${DEV_COMMON:-/usr/local/lib/dev-envs/common.sh}"
 dev_defaults
 ENV_LABEL="${ENV_NAME:-dev}"
-LOCAL_BASE="/vault/_local/${ENV_LABEL}"
-SHARED_BASE="/vault/shared"
+LOCAL_BASE="${VAULT_ROOT}/_local/${ENV_LABEL}"
+SHARED_BASE="${VAULT_ROOT}/shared"
 
 ACTION="${1:-status}"
 shift || true
+
+normalize_pnpm_sub() {
+    case "${1:-add}" in
+        install|i) printf 'add\n' ;;
+        uninstall|rm) printf 'remove\n' ;;
+        upgrade|up) printf 'update\n' ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
 
 sync_global_skills() {
     mkdir -p "${SHARED_BASE}/skills"
@@ -17,19 +26,19 @@ sync_global_skills() {
         [ -d "${sdir}" ] || continue
         local sname
         sname="$(basename "${sdir}")"
-        for cprof in /vault/claude/*; do
+        for cprof in "${VAULT_ROOT}/claude"/*; do
             [ -d "${cprof}" ] || continue
             mkdir -p "${cprof}/skills"
             ln -sfn "${sdir}" "${cprof}/skills/${sname}"
         done
-        for xprof in /vault/codex/*; do
+        for xprof in "${VAULT_ROOT}/codex"/*; do
             [ -d "${xprof}" ] || continue
             mkdir -p "${xprof}/skills"
             ln -sfn "${sdir}" "${xprof}/skills/${sname}"
         done
         count=$((count + 1))
     done
-    echo -e "\033[1;32m✔ ${count} skill(s) globais de /vault/shared/skills sincronizadas com todos os perfis Claude e Codex!\033[0m"
+    echo -e "\033[1;32m✔ ${count} skill(s) globais de ${SHARED_BASE}/skills sincronizadas com todos os perfis Claude e Codex!\033[0m"
 }
 
 show_status() {
@@ -39,37 +48,45 @@ show_status() {
     echo -e " ⚙️  \033[1mRUNTIMES ATIVOS NESTE CONTAINER:\033[0m"
     echo -e "   • Node.js      : $(node -v 2>/dev/null || echo 'N/A') ($(which node 2>/dev/null || echo 'N/A'))"
     echo -e "   • NPM          : $(npm -v 2>/dev/null || echo 'N/A')"
+    echo -e "   • pnpm / pnpx  : $(pnpm -v 2>/dev/null || echo 'N/A') ($(which pnpm 2>/dev/null || echo 'N/A'))"
     echo -e "   • Python 3     : $(python3 --version 2>/dev/null || echo 'N/A') ($(which python3 2>/dev/null || echo 'N/A'))"
     echo -e "   • uv / uvx     : $(uv --version 2>/dev/null || echo 'N/A') ($(which uv 2>/dev/null || echo 'N/A'))"
+    echo -e "   • GitHub CLI   : $(gh --version 2>/dev/null | head -n 1 || echo 'N/A')"
     echo -e "   • Docker       : $(docker --version 2>/dev/null || echo 'N/A')"
     echo -e "   • Compose      : $(docker compose version 2>/dev/null || echo 'N/A')"
     echo ""
-    echo -e " 🌍 \033[1mCAMADA GLOBAL (/vault/shared — compartilhada com TODOS os containers):\033[0m"
-    echo -e "   • Binários (/vault/shared/bin):"
+    echo -e " 🌍 \033[1mCAMADA GLOBAL (${SHARED_BASE} — compartilhada com TODOS os containers):\033[0m"
+    echo -e "   • Binários (${SHARED_BASE}/bin):"
     ls -1 "${SHARED_BASE}/bin" 2>/dev/null | sed 's/^/     - /' || echo "     (vazio)"
-    echo -e "   • Tools Python/uv Globais (/vault/shared/uv/tools):"
+    echo -e "   • Tools Python/uv Globais (${SHARED_BASE}/uv/tools):"
     ls -1 "${SHARED_BASE}/uv/tools" 2>/dev/null | grep -v '^\.' | sed 's/^/     - /' || echo "     (vazio)"
-    echo -e "   • Binários NPM Globais (/vault/shared/npm-global/bin):"
+    echo -e "   • Binários NPM Globais (${SHARED_BASE}/npm-global/bin):"
     ls -1 "${SHARED_BASE}/npm-global/bin" 2>/dev/null | sed 's/^/     - /' || echo "     (vazio)"
-    echo -e "   • Skills Globais (/vault/shared/skills):"
+    echo -e "   • Binários pnpm Globais (${SHARED_BASE}/pnpm):"
+    find "${SHARED_BASE}/pnpm" -maxdepth 1 \( -type f -o -type l \) -printf '%f\n' 2>/dev/null | sort | sed 's/^/     - /' || echo "     (vazio)"
+    echo -e "   • Skills Globais (${SHARED_BASE}/skills):"
     ls -1 "${SHARED_BASE}/skills" 2>/dev/null | sed 's/^/     - /' || echo "     (vazio)"
     echo ""
     echo -e " 📦 \033[1mCAMADA LOCAL DESTE AMBIENTE (${LOCAL_BASE} — isolada e persistente):\033[0m"
-    echo -e "   • Binários Locais (~/.local/bin):"
-    ls -1 "/home/vscode/.local/bin" 2>/dev/null | sed 's/^/     - /' || echo "     (vazio)"
+    echo -e "   • Binários Locais (${DEV_HOME}/.local/bin):"
+    ls -1 "${DEV_HOME}/.local/bin" 2>/dev/null | sed 's/^/     - /' || echo "     (vazio)"
     echo -e "   • Binários NPM Locais (${LOCAL_BASE}/npm-global/bin):"
     ls -1 "${LOCAL_BASE}/npm-global/bin" 2>/dev/null | sed 's/^/     - /' || echo "     (vazio)"
+    echo -e "   • Binários pnpm Locais (${LOCAL_BASE}/pnpm):"
+    find "${LOCAL_BASE}/pnpm" -maxdepth 1 \( -type f -o -type l \) -printf '%f\n' 2>/dev/null | sort | sed 's/^/     - /' || echo "     (vazio)"
     echo -e "   • Versões Node.js Locais (${LOCAL_BASE}/n/n/versions/node):"
     ls -1 "${LOCAL_BASE}/n/n/versions/node" 2>/dev/null | sed 's/^/     - v/' || echo "     (usando Node v22 padrão da imagem)"
     echo "----------------------------------------------------------------------"
     echo " 💡 Comandos rápidos do dev-pkg:"
     echo "   • dev-pkg global npm install <pkg>  -> Instala pacote NPM p/ TODOS os containers"
     echo "   • dev-pkg local npm install <pkg>   -> Instala pacote NPM SÓ neste container"
+    echo "   • dev-pkg global pnpm add <pkg>     -> Instala pacote pnpm p/ TODOS os containers"
+    echo "   • dev-pkg local pnpm add <pkg>      -> Instala pacote pnpm SÓ neste container"
     echo "   • dev-pkg global uv install <pkg>   -> Instala tool Python (uv) p/ TODOS os containers"
     echo "   • dev-pkg local uv install <pkg>    -> Instala tool Python (uv) SÓ neste container"
     echo "   • dev-pkg node <18|20|22|lts>       -> Muda a versão do Node.js SÓ neste container"
     echo "   • dev-pkg python <3.11|3.12|3.13>   -> Instala versão do Python via uv neste container"
-    echo "   • dev-pkg sync-skills               -> Sincroniza /vault/shared/skills com todos os CLIs"
+    echo "   • dev-pkg sync-skills               -> Sincroniza ${SHARED_BASE}/skills com todos os CLIs"
     echo "======================================================================"
 }
 
@@ -83,9 +100,19 @@ case "${ACTION}" in
         shift 2 || true
         case "${mgr}" in
             npm)
-                mkdir -p "${SHARED_BASE}/npm-global"
+                mkdir -p "${SHARED_BASE}/npm-global" "${SHARED_BASE}/cache/npm"
                 echo -e "\033[1;36m🌍 [GLOBAL NPM] Executando: npm ${sub} -g $* em ${SHARED_BASE}/npm-global...\033[0m"
-                NPM_CONFIG_PREFIX="${SHARED_BASE}/npm-global" npm "${sub}" -g "$@"
+                NPM_CONFIG_PREFIX="${SHARED_BASE}/npm-global" \
+                NPM_CONFIG_CACHE="${SHARED_BASE}/cache/npm" \
+                npm "${sub}" -g "$@"
+                ;;
+            pnpm)
+                pnpm_sub="$(normalize_pnpm_sub "${sub}")"
+                mkdir -p "${SHARED_BASE}/pnpm" "${SHARED_BASE}/cache/pnpm"
+                echo -e "\033[1;36m🌍 [GLOBAL PNPM] Executando: pnpm ${pnpm_sub} -g $* em ${SHARED_BASE}/pnpm...\033[0m"
+                PNPM_HOME="${SHARED_BASE}/pnpm" \
+                PATH="${SHARED_BASE}/pnpm:${PATH}" \
+                pnpm "${pnpm_sub}" -g --store-dir "${SHARED_BASE}/cache/pnpm" "$@"
                 ;;
             uv)
                 mkdir -p "${SHARED_BASE}/uv/tools" "${SHARED_BASE}/uv/python" "${SHARED_BASE}/bin"
@@ -96,7 +123,7 @@ case "${ACTION}" in
                 uv tool "${sub}" "$@"
                 ;;
             *)
-                echo "Uso: dev-pkg global <npm|uv> <install|uninstall|upgrade> <pacote...>"
+                echo "Uso: dev-pkg global <npm|pnpm|uv> <install|add|uninstall|upgrade> <pacote...>"
                 exit 1
                 ;;
         esac
@@ -107,20 +134,30 @@ case "${ACTION}" in
         shift 2 || true
         case "${mgr}" in
             npm)
-                mkdir -p "${LOCAL_BASE}/npm-global"
+                mkdir -p "${LOCAL_BASE}/npm-global" "${SHARED_BASE}/cache/npm"
                 echo -e "\033[1;33m📦 [LOCAL NPM - ${ENV_LABEL}] Executando: npm ${sub} -g $* em ${LOCAL_BASE}/npm-global...\033[0m"
-                NPM_CONFIG_PREFIX="${LOCAL_BASE}/npm-global" npm "${sub}" -g "$@"
+                NPM_CONFIG_PREFIX="${LOCAL_BASE}/npm-global" \
+                NPM_CONFIG_CACHE="${SHARED_BASE}/cache/npm" \
+                npm "${sub}" -g "$@"
+                ;;
+            pnpm)
+                pnpm_sub="$(normalize_pnpm_sub "${sub}")"
+                mkdir -p "${LOCAL_BASE}/pnpm" "${SHARED_BASE}/cache/pnpm"
+                echo -e "\033[1;33m📦 [LOCAL PNPM - ${ENV_LABEL}] Executando: pnpm ${pnpm_sub} -g $* em ${LOCAL_BASE}/pnpm...\033[0m"
+                PNPM_HOME="${LOCAL_BASE}/pnpm" \
+                PATH="${LOCAL_BASE}/pnpm:${PATH}" \
+                pnpm "${pnpm_sub}" -g --store-dir "${SHARED_BASE}/cache/pnpm" "$@"
                 ;;
             uv)
-                mkdir -p "/home/vscode/.local/bin"
-                echo -e "\033[1;33m📦 [LOCAL UV - ${ENV_LABEL}] Executando: uv tool ${sub} $* em /home/vscode/.local...\033[0m"
-                UV_TOOL_DIR="/home/vscode/.local/share/uv/tools" \
-                UV_TOOL_BIN_DIR="/home/vscode/.local/bin" \
-                UV_PYTHON_INSTALL_DIR="/home/vscode/.local/share/uv/python" \
+                mkdir -p "${DEV_HOME}/.local/bin"
+                echo -e "\033[1;33m📦 [LOCAL UV - ${ENV_LABEL}] Executando: uv tool ${sub} $* em ${DEV_HOME}/.local...\033[0m"
+                UV_TOOL_DIR="${DEV_HOME}/.local/share/uv/tools" \
+                UV_TOOL_BIN_DIR="${DEV_HOME}/.local/bin" \
+                UV_PYTHON_INSTALL_DIR="${DEV_HOME}/.local/share/uv/python" \
                 uv tool "${sub}" "$@"
                 ;;
             *)
-                echo "Uso: dev-pkg local <npm|uv> <install|uninstall|upgrade> <pacote...>"
+                echo "Uso: dev-pkg local <npm|pnpm|uv> <install|add|uninstall|upgrade> <pacote...>"
                 exit 1
                 ;;
         esac

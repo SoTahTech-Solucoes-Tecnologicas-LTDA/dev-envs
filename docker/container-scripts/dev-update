@@ -1,0 +1,399 @@
+#!/usr/bin/env bash
+# Container-side unified updater for shared (/vault/shared) and local (/vault/_local/*) tools.
+# Safe to run inside an active environment container or an ephemeral --rm container without DinD.
+set -euo pipefail
+
+VAULT_ROOT="${VAULT_ROOT:-/vault}"
+SHARED_BASE="${VAULT_ROOT}/shared"
+export PATH="${SHARED_BASE}/bin:${SHARED_BASE}/pnpm:${SHARED_BASE}/npm-global/bin:/usr/local/share/npm-global/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+
+usage() {
+    cat <<'EOF'
+Uso: dev-update [all | clis | claude | codex | agy | npm | pnpm | uv | python | pipx | gh | cargo]...
+Atualiza ferramentas na camada compartilhada (/vault/shared) e camadas locais (/vault/_local)
+substituindo binários de forma atômica (sem ETXTBSY em processos em execução).
+EOF
+}
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ] || [ "${1:-}" = "help" ]; then
+    usage
+    exit 0
+fi
+
+atomic_install_bin() {
+    local src="$1" dest="$2" dir tmp
+    dir="$(dirname "$dest")"
+    mkdir -p "$dir"
+    tmp="$(mktemp "${dir}/.$(basename "$dest").tmp.XXXXXX")"
+    install -m 755 "$src" "$tmp"
+    mv -f "$tmp" "$dest"
+}
+
+resolve_github_latest_tag() {
+    local repo="$1" tag="" loc=""
+    tag="$(curl -fsSL --max-time 15 "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null \
+        | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("tag_name",""))' 2>/dev/null || true)"
+    if [ -z "$tag" ]; then
+        loc="$(curl -fsSLI -o /dev/null -w '%{url_effective}' --max-time 15 "https://github.com/${repo}/releases/latest" 2>/dev/null || true)"
+        case "$loc" in
+            */releases/tag/*) tag="${loc##*/releases/tag/}" ;;
+        esac
+    fi
+    printf '%s' "$tag"
+}
+
+list_npm_packages_in_prefix() {
+    local prefix="$1" skip_core="${2:-false}"
+    local nm="${prefix}/lib/node_modules"
+    [ -d "$nm" ] || return 0
+    python3 - "$nm" "$skip_core" <<'PY'
+import json, pathlib, sys
+nm = pathlib.Path(sys.argv[1])
+skip_core = sys.argv[2] == 'true'
+skip = {'@anthropic-ai/claude-code', '@openai/codex', 'pnpm', 'npm', 'corepack'} if skip_core else {'npm', 'corepack'}
+for entry in sorted(nm.iterdir(), key=lambda p: p.name):
+    if entry.name.startswith('.'):
+        continue
+    dirs = sorted(entry.iterdir(), key=lambda p: p.name) if (entry.name.startswith('@') and entry.is_dir()) else [entry]
+    for pkg_dir in dirs:
+        pj = pkg_dir / 'package.json'
+        if not pj.is_file():
+            continue
+        try:
+            name = json.loads(pj.read_text(encoding='utf-8')).get('name')
+        except Exception:
+            continue
+        if name and name not in skip:
+            print(name)
+PY
+}
+
+has_pnpm_global_packages() {
+    local pnpm_home="$1"
+    [ -d "${pnpm_home}/global" ] || return 1
+    python3 - "${pnpm_home}/global" <<'PY'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+for pj in root.glob('*/package.json'):
+    try:
+        data = json.loads(pj.read_text(encoding='utf-8'))
+    except Exception:
+        continue
+    if data.get('dependencies') or data.get('optionalDependencies'):
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
+update_npm_pkg_shared() {
+    local label="$1" pkg="$2"
+    mkdir -p "${SHARED_BASE}/npm-global" "${SHARED_BASE}/cache/npm"
+    echo "-> Atualizando ${label} (${pkg}) em ${SHARED_BASE}/npm-global..."
+    NPM_CONFIG_PREFIX="${SHARED_BASE}/npm-global" \
+    NPM_CONFIG_CACHE="${SHARED_BASE}/cache/npm" \
+    npm install -g "${pkg}@latest"
+}
+
+update_claude() {
+    update_npm_pkg_shared "Claude Code" "@anthropic-ai/claude-code"
+}
+
+update_codex() {
+    update_npm_pkg_shared "OpenAI Codex" "@openai/codex"
+}
+
+update_agy() {
+    local src="" stage=""
+    mkdir -p "${SHARED_BASE}/bin"
+    if [ -x "${SHARED_BASE}/bin/agy" ]; then
+        src="${SHARED_BASE}/bin/agy"
+    elif command -v agy >/dev/null 2>&1; then
+        src="$(command -v agy)"
+    else
+        echo "Aviso: binário agy não encontrado para atualização." >&2
+        return 0
+    fi
+    echo "-> Atualizando Antigravity CLI (agy) atomicamente em ${SHARED_BASE}/bin/agy..."
+    stage="$(mktemp -d "${SHARED_BASE}/bin/.agy-stage.XXXXXX")"
+    install -m 755 "$src" "${stage}/agy"
+    if AGY_CLI_DISABLE_AUTO_UPDATE=false "${stage}/agy" update && "${stage}/agy" --version >/dev/null 2>&1; then
+        mv -f "${stage}/agy" "${SHARED_BASE}/bin/agy"
+        rm -rf "$stage"
+    else
+        rm -rf "$stage"
+        echo "Erro: falha ao atualizar agy no diretório temporário." >&2
+        return 1
+    fi
+}
+
+update_gh() {
+    local arch="" tag="" ver="" url="" stage="" gh_bin=""
+    case "$(uname -m)" in
+        x86_64|amd64) arch="amd64" ;;
+        aarch64|arm64) arch="arm64" ;;
+        *) echo "Aviso: arquitetura $(uname -m) não suportada para download direto do gh." >&2; return 0 ;;
+    esac
+    url="${DEV_UPDATE_GH_TARBALL_URL:-}"
+    if [ -z "$url" ]; then
+        tag="$(resolve_github_latest_tag "cli/cli")"
+        ver="${tag#v}"
+        if [ -z "$ver" ]; then
+            echo "Aviso: não foi possível resolver a versão mais recente do GitHub CLI (cli/cli)." >&2
+            return 0
+        fi
+        url="https://github.com/cli/cli/releases/download/v${ver}/gh_${ver}_linux_${arch}.tar.gz"
+    fi
+    echo "-> Atualizando GitHub CLI (gh) em ${SHARED_BASE}/bin/gh..."
+    mkdir -p "${SHARED_BASE}/bin"
+    stage="$(mktemp -d "${SHARED_BASE}/bin/.gh-stage.XXXXXX")"
+    if curl -fsSL --max-time 60 "$url" -o "${stage}/gh.tar.gz" && tar -xzf "${stage}/gh.tar.gz" -C "$stage"; then
+        gh_bin="$(find "$stage" -type f -name gh -perm -u+x | head -n 1 || true)"
+        if [ -z "$gh_bin" ]; then
+            gh_bin="$(find "$stage" -type f -path '*/bin/gh' | head -n 1 || true)"
+        fi
+        if [ -n "$gh_bin" ]; then
+            chmod 755 "$gh_bin"
+            "$gh_bin" --version >/dev/null
+            atomic_install_bin "$gh_bin" "${SHARED_BASE}/bin/gh"
+            rm -rf "$stage"
+            return 0
+        fi
+    fi
+    rm -rf "$stage"
+    echo "Erro: falha ao baixar ou extrair GitHub CLI." >&2
+    return 1
+}
+
+update_uv() {
+    local triple="" tag="" url="" stage="" uv_bin="" uvx_bin="" dir=""
+    case "$(uname -m)" in
+        x86_64|amd64) triple="x86_64-unknown-linux-gnu" ;;
+        aarch64|arm64) triple="aarch64-unknown-linux-gnu" ;;
+        *) triple="" ;;
+    esac
+    url="${DEV_UPDATE_UV_TARBALL_URL:-}"
+    if [ -z "$url" ] && [ -n "$triple" ]; then
+        tag="$(resolve_github_latest_tag "astral-sh/uv")"
+        if [ -n "$tag" ]; then
+            url="https://github.com/astral-sh/uv/releases/download/${tag}/uv-${triple}.tar.gz"
+        fi
+    fi
+    if [ -n "$url" ]; then
+        echo "-> Atualizando uv e uvx em ${SHARED_BASE}/bin..."
+        mkdir -p "${SHARED_BASE}/bin"
+        stage="$(mktemp -d "${SHARED_BASE}/bin/.uv-stage.XXXXXX")"
+        if curl -fsSL --max-time 60 "$url" -o "${stage}/uv.tar.gz" && tar -xzf "${stage}/uv.tar.gz" -C "$stage"; then
+            uv_bin="$(find "$stage" -type f -name uv | head -n 1 || true)"
+            uvx_bin="$(find "$stage" -type f -name uvx | head -n 1 || true)"
+            if [ -n "$uv_bin" ]; then
+                chmod 755 "$uv_bin"
+                "$uv_bin" --version >/dev/null
+                atomic_install_bin "$uv_bin" "${SHARED_BASE}/bin/uv"
+            fi
+            if [ -n "$uvx_bin" ]; then
+                chmod 755 "$uvx_bin"
+                atomic_install_bin "$uvx_bin" "${SHARED_BASE}/bin/uvx"
+            fi
+        fi
+        rm -rf "$stage"
+    fi
+
+    local uv_exec=""
+    if [ -x "${SHARED_BASE}/bin/uv" ]; then
+        uv_exec="${SHARED_BASE}/bin/uv"
+    elif command -v uv >/dev/null 2>&1; then
+        uv_exec="$(command -v uv)"
+    fi
+    [ -n "$uv_exec" ] || return 0
+
+    if [ -d "${SHARED_BASE}/uv/tools" ] && find "${SHARED_BASE}/uv/tools" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | grep -q .; then
+        echo "-> Atualizando tools Python (uv) compartilhadas em ${SHARED_BASE}/uv/tools..."
+        mkdir -p "${SHARED_BASE}/bin" "${SHARED_BASE}/uv/python" "${SHARED_BASE}/cache/uv"
+        UV_TOOL_DIR="${SHARED_BASE}/uv/tools" \
+        UV_TOOL_BIN_DIR="${SHARED_BASE}/bin" \
+        UV_PYTHON_INSTALL_DIR="${SHARED_BASE}/uv/python" \
+        UV_CACHE_DIR="${SHARED_BASE}/cache/uv" \
+        "$uv_exec" tool upgrade --all || true
+    fi
+
+    for dir in "${VAULT_ROOT}/_local"/*/local/share/uv/tools; do
+        [ -d "$dir" ] || continue
+        if find "$dir" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | grep -q .; then
+            local env_local
+            env_local="$(dirname "$(dirname "$(dirname "$dir")")")"
+            echo "-> Atualizando tools Python (uv) locais em ${dir}..."
+            mkdir -p "${env_local}/bin" "${env_local}/share/uv/python"
+            UV_TOOL_DIR="$dir" \
+            UV_TOOL_BIN_DIR="${env_local}/bin" \
+            UV_PYTHON_INSTALL_DIR="${env_local}/share/uv/python" \
+            UV_CACHE_DIR="${SHARED_BASE}/cache/uv" \
+            "$uv_exec" tool upgrade --all || true
+        fi
+    done
+}
+
+update_python() {
+    local uv_exec="" py_dir=""
+    if [ -x "${SHARED_BASE}/bin/uv" ]; then
+        uv_exec="${SHARED_BASE}/bin/uv"
+    elif command -v uv >/dev/null 2>&1; then
+        uv_exec="$(command -v uv)"
+    fi
+    [ -n "$uv_exec" ] || return 0
+    for py_dir in "${SHARED_BASE}/uv/python" "${VAULT_ROOT}/_local"/*/local/share/uv/python; do
+        [ -d "$py_dir" ] || continue
+        if find "$py_dir" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | grep -q .; then
+            echo "-> Atualizando runtimes Python gerenciados pelo uv em ${py_dir}..."
+            UV_PYTHON_INSTALL_DIR="$py_dir" UV_CACHE_DIR="${SHARED_BASE}/cache/uv" \
+                "$uv_exec" python upgrade 2>/dev/null || true
+        fi
+    done
+}
+
+update_npm() {
+    local pkg="" prefix=""
+    local -a pkgs=()
+    if [ -d "${SHARED_BASE}/npm-global/lib/node_modules" ]; then
+        mapfile -t pkgs < <(list_npm_packages_in_prefix "${SHARED_BASE}/npm-global" true)
+        if [ "${#pkgs[@]}" -gt 0 ]; then
+            echo "-> Atualizando pacotes npm globais em ${SHARED_BASE}/npm-global: ${pkgs[*]}..."
+            mkdir -p "${SHARED_BASE}/cache/npm"
+            for pkg in "${pkgs[@]}"; do
+                NPM_CONFIG_PREFIX="${SHARED_BASE}/npm-global" \
+                NPM_CONFIG_CACHE="${SHARED_BASE}/cache/npm" \
+                npm install -g "${pkg}@latest"
+            done
+        fi
+    fi
+    for prefix in "${VAULT_ROOT}/_local"/*/npm-global; do
+        [ -d "${prefix}/lib/node_modules" ] || continue
+        mapfile -t pkgs < <(list_npm_packages_in_prefix "$prefix" false)
+        if [ "${#pkgs[@]}" -gt 0 ]; then
+            echo "-> Atualizando pacotes npm locais em ${prefix}: ${pkgs[*]}..."
+            mkdir -p "${SHARED_BASE}/cache/npm"
+            for pkg in "${pkgs[@]}"; do
+                NPM_CONFIG_PREFIX="$prefix" \
+                NPM_CONFIG_CACHE="${SHARED_BASE}/cache/npm" \
+                npm install -g "${pkg}@latest"
+            done
+        fi
+    done
+}
+
+update_pnpm() {
+    local pnpm_dir=""
+    update_npm_pkg_shared "pnpm / pnpx" "pnpm"
+    local pnpm_exec="${SHARED_BASE}/npm-global/bin/pnpm"
+    if [ ! -x "$pnpm_exec" ]; then
+        pnpm_exec="$(command -v pnpm 2>/dev/null || true)"
+    fi
+    [ -n "$pnpm_exec" ] || return 0
+    mkdir -p "${SHARED_BASE}/pnpm" "${SHARED_BASE}/cache/pnpm"
+    if has_pnpm_global_packages "${SHARED_BASE}/pnpm"; then
+        echo "-> Atualizando pacotes pnpm globais em ${SHARED_BASE}/pnpm..."
+        PNPM_HOME="${SHARED_BASE}/pnpm" \
+        PATH="${SHARED_BASE}/pnpm:${SHARED_BASE}/npm-global/bin:${PATH}" \
+        "$pnpm_exec" update -g --latest --store-dir "${SHARED_BASE}/cache/pnpm"
+    fi
+    for pnpm_dir in "${VAULT_ROOT}/_local"/*/pnpm; do
+        [ -d "$pnpm_dir" ] || continue
+        if has_pnpm_global_packages "$pnpm_dir"; then
+            echo "-> Atualizando pacotes pnpm locais em ${pnpm_dir}..."
+            PNPM_HOME="$pnpm_dir" \
+            PATH="${pnpm_dir}:${SHARED_BASE}/npm-global/bin:${PATH}" \
+            "$pnpm_exec" update -g --latest --store-dir "${SHARED_BASE}/cache/pnpm"
+        fi
+    done
+}
+
+update_pipx() {
+    command -v pipx >/dev/null 2>&1 || return 0
+    local pipx_dir="" env_local=""
+    if [ -d "${SHARED_BASE}/pipx/venvs" ] && find "${SHARED_BASE}/pipx/venvs" -mindepth 1 -maxdepth 1 -type d | grep -q .; then
+        echo "-> Atualizando pacotes pipx compartilhados em ${SHARED_BASE}/pipx..."
+        PIPX_HOME="${SHARED_BASE}/pipx" PIPX_BIN_DIR="${SHARED_BASE}/bin" pipx upgrade-all || true
+    fi
+    for pipx_dir in "${VAULT_ROOT}/_local"/*/local/share/pipx; do
+        [ -d "${pipx_dir}/venvs" ] || continue
+        if find "${pipx_dir}/venvs" -mindepth 1 -maxdepth 1 -type d | grep -q .; then
+            env_local="$(dirname "$(dirname "$pipx_dir")")"
+            echo "-> Atualizando pacotes pipx locais em ${pipx_dir}..."
+            PIPX_HOME="$pipx_dir" PIPX_BIN_DIR="${env_local}/bin" pipx upgrade-all || true
+        fi
+    done
+}
+
+update_cargo() {
+    local crates_file="" cargo_dir="" env_dir="" cargo_exec="" crate=""
+    local -a crates=()
+    for crates_file in "${SHARED_BASE}/cargo/.crates2.json" "${VAULT_ROOT}/_local"/*/cargo/.crates2.json; do
+        [ -f "$crates_file" ] || continue
+        cargo_dir="$(dirname "$crates_file")"
+        env_dir="$(dirname "$cargo_dir")"
+        if [ -x "${cargo_dir}/bin/cargo" ]; then
+            cargo_exec="${cargo_dir}/bin/cargo"
+        elif command -v cargo >/dev/null 2>&1; then
+            cargo_exec="$(command -v cargo)"
+        else
+            echo "Aviso: crates encontrados em ${cargo_dir}, mas toolchain cargo não está ativo neste container." >&2
+            continue
+        fi
+        mapfile -t crates < <(python3 - "$crates_file" <<'PY'
+import json, pathlib, re, sys
+data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))
+for key in sorted(data.get('installs', {})):
+    m = re.match(r'^(\S+)\s+(\S+)\s+\(([^)]+)\)$', key.strip())
+    if m and m.group(3).startswith('registry+'):
+        print(m.group(1))
+PY
+)
+        if [ "${#crates[@]}" -gt 0 ]; then
+            echo "-> Atualizando crates cargo em ${cargo_dir}: ${crates[*]}..."
+            for crate in "${crates[@]}"; do
+                CARGO_HOME="$cargo_dir" RUSTUP_HOME="${env_dir}/rustup" \
+                PATH="${cargo_dir}/bin:${PATH}" "$cargo_exec" install "$crate" || true
+            done
+        fi
+    done
+}
+
+declare -A SEEN=()
+declare -a QUEUE=()
+
+enqueue() {
+    local item="$1"
+    if [ -z "${SEEN[$item]:-}" ]; then
+        SEEN[$item]=1
+        QUEUE+=("$item")
+    fi
+}
+
+if [ "$#" -eq 0 ]; then
+    set -- all
+fi
+
+for arg in "$@"; do
+    case "$arg" in
+        all)
+            for t in claude codex agy gh uv python pnpm npm pipx cargo; do enqueue "$t"; done
+            ;;
+        clis)
+            for t in claude codex agy; do enqueue "$t"; done
+            ;;
+        claude|codex|agy|npm|pnpm|uv|python|pipx|gh|cargo)
+            enqueue "$arg"
+            ;;
+        git)
+            echo "Nota: git faz parte da camada base Ubuntu (apt); use 'dev-ctl build --pull && dev-ctl up all'."
+            ;;
+        *)
+            echo "Alvo desconhecido em dev-update: ${arg}" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+for target in "${QUEUE[@]}"; do
+    "update_${target}"
+done

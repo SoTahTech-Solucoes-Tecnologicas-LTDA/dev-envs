@@ -47,8 +47,9 @@ dev-ctl run trabalho python3 -c 'print("Olá")'
 # Para pipes, redirecionamentos e expansão de shell, peça Bash explicitamente.
 dev-ctl run trabalho bash -lc 'node --version && python3 --version'
 
-# Pacotes globais e locais; os comandos rodam no Docker.
+# Pacotes globais e locais (npm, pnpm/pnpx e uv); os comandos rodam no Docker.
 dev-pkg global npm install typescript
+dev-pkg global pnpm add typescript
 dev-pkg trabalho local uv install ruff
 dev-pkg trabalho node lts
 dev-pkg trabalho python 3.12
@@ -56,8 +57,12 @@ dev-pkg trabalho python 3.12
 # CLI instalada no computador, usando as contas do cofre.
 with-env trabalho gh auth status
 
-# Atualizar CLIs compartilhadas. Instalações locais podem ter prioridade.
-dev-ctl update-cli all
+# Verificar e atualizar todas as ferramentas (CLIs, gh, uv/Python, pnpm/pnpx, npm, pipx, cargo)
+# sem precisar subir os daemons DinD quando os ambientes estão parados.
+dev-ctl update --check
+dev-ctl update
+dev-ctl autoupdate status          # Padrão: auto (ou mode notify / off)
+dev-ctl update-cli all             # Atalho específico das 3 CLIs de IA
 
 # Aplicar mudanças no Dockerfile ou nos scripts de docker/.
 dev-ctl build

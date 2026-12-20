@@ -17,10 +17,17 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import types
 from urllib.parse import quote
 
-ROOT = Path(__file__).resolve().parents[1]
+LIB_DIR = Path(__file__).resolve().parent
+if str(LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(LIB_DIR))
+
+ROOT = LIB_DIR.parents[0]
 CLIS = ('claude', 'codex', 'agy', 'gh')
+AUTO_UPDATE_MODES = ('auto', 'notify', 'off')
+DEFAULT_AUTO_UPDATE_MODE = 'auto'
 PROFILE_KEYS = {cli: cli.upper() + '_PROFILE' for cli in CLIS}
 HOST_ALIAS_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
 DEFAULT_DIND_CACHE_LIMIT = '10GB'
@@ -39,6 +46,11 @@ PUBLIC_DIRS = ('bin', 'lib', 'docker', 'docs', 'tests', '.github')
 PUBLIC_FILES = ('README.md', 'GUIA-RAPIDO.md', 'CONTRIBUTING.md', 'LICENSE',
                 '.gitignore', '.gitattributes', 'setup.sh', 'config.example.json',
                 'envs/README.md', 'envs/_template/config.example.json', 'vault/README.md', 'workspaces/README.md', 'backups/README.md')
+
+
+def _self_module():
+    mod = sys.modules.get(__name__)
+    return mod if mod is not None else types.SimpleNamespace(**globals())
 
 
 def fail(message):
@@ -97,6 +109,9 @@ def settings(required=True):
         return None
     data = json.loads(path.read_text())
     name(data['namespace'])
+    mode = data.get('auto_update_mode')
+    if mode is not None and mode not in AUTO_UPDATE_MODES:
+        fail('Modo de auto-update inválido em settings.json: use auto, notify ou off.')
     return data
 
 
@@ -224,8 +239,9 @@ def ensure_profile(cli, profile):
 
 
 def ensure_dirs():
-    for directory in ('vault/shared/bin', 'vault/shared/skills',
-                      'vault/shared/cache/uv', 'vault/shared/cache/pip', 'vault/shared/cache/npm',
+    for directory in ('vault/shared/bin', 'vault/shared/pnpm', 'vault/shared/skills',
+                      'vault/shared/cache/uv', 'vault/shared/cache/pip',
+                      'vault/shared/cache/npm', 'vault/shared/cache/pnpm',
                       'vault/_state', 'vault/_local', 'vault/_history',
                       'workspaces/_transfer', 'backups'):
         (ROOT / directory).mkdir(parents=True, exist_ok=True)
@@ -605,7 +621,8 @@ def setup(args):
         fail('Namespace já configurado; preserve-o para manter nomes e volumes.')
     if not common:
         namespace = opts.namespace or 'dev-envs-' + hashlib.sha256(str(ROOT).encode()).hexdigest()[:6]
-        common = {'version': 1, 'namespace': name(namespace), 'image': namespace + ':latest'}
+        common = {'version': 1, 'namespace': name(namespace), 'image': namespace + ':latest',
+                  'auto_update_mode': DEFAULT_AUTO_UPDATE_MODE}
         atomic_json(ROOT / '.dev-envs/settings.json', common)
     for entry in entries:
         env = entry['name']
@@ -628,7 +645,7 @@ def setup(args):
     print('Configuração pronta. Veja ./bin/dev-ctl status e ./bin/dev-ctl help.')
 
 
-HOST_COMMANDS = ('dev-ctl', 'dev-status', 'dev-pkg', 'with-env', 'cli-status',
+HOST_COMMANDS = ('dev-ctl', 'dev-status', 'dev-pkg', 'dev-update', 'with-env', 'cli-status',
                  'cli-login', 'cli-run', 'cli-profile', 'cli-update', 'switch-cli', 'dev-extensions')
 
 
@@ -649,6 +666,8 @@ def command_dispatch(invoked, args):
         return main(['status', *args])
     if invoked == 'dev-pkg':
         return main(['pkg', *args])
+    if invoked == 'dev-update':
+        return main(['update', *args])
     if invoked == 'with-env':
         return main(['with-env', *args])
     if invoked.startswith('code-'):
@@ -660,13 +679,15 @@ def command_dispatch(invoked, args):
         if len(args) < 2:
             fail('Informe o ambiente depois de --env.')
         explicit, args = args[1], args[2:]
+    if invoked == 'cli-update':
+        if explicit is not None:
+            env_config(explicit)
+        return main(['update-cli', *args])
     env = selected_env(explicit)
     if invoked == 'switch-cli':
         return main(['switch', env, *args])
     if invoked == 'cli-profile':
         return main(['profile', *args])
-    if invoked == 'cli-update':
-        return main(['update-cli', *args])
     if invoked == 'cli-login':
         if not args:
             fail('Uso: cli-login [--env AMBIENTE] CLI [PERFIL]')
@@ -734,6 +755,8 @@ def install_commands():
     if common.get('default_env') not in env_names():
         common['default_env'] = next(iter(env_names()), None)
     atomic_json(ROOT / '.dev-envs/settings.json', common)
+    import updater
+    updater.maybe_setup_systemd_on_install(_self_module())
     print('Comandos instalados em ~/.local/bin. Abra outro terminal ou execute: source ~/.bashrc')
 
 
@@ -931,6 +954,8 @@ def archive(output, public=False):
                         if not path.is_file() or path.is_symlink():
                             continue
                         if rel.parts[:2] in (('vault', '_local'), ('vault', '_history'), ('vault', 'shared')):
+                            continue
+                        if rel.as_posix() == 'vault/_state/updates.json':
                             continue
                         if path.name == 'compose.generated.json' or any(p in ('cache', '.tmp', 'tmp') for p in rel.parts):
                             continue
@@ -1323,7 +1348,7 @@ def main(argv=None):
         return command_dispatch(args.pop(0), args)
     if action == 'migrate-legacy':
         from migration import migrate
-        return migrate(args, sys.modules[__name__])
+        return migrate(args, _self_module())
     if action == 'default-env':
         if len(args) != 1:
             fail('Uso: dev-ctl default-env AMBIENTE')
@@ -1357,6 +1382,8 @@ def main(argv=None):
   ssh-alias add|remove|list ...       Mapear alias SSH do host (perfil gh)
   with-env AMBIENTE [COMANDO...]       Usar perfis no host (sem isolamento)
   pkg [AMBIENTE] COMANDO...           Pacotes globais/locais e runtimes
+  update [--check|--apply] [opções]   Verificar/atualizar ferramentas sem subir DinD
+  autoupdate [status|enable|disable|mode <auto|notify|off>|run] [--json]
   update-cli [CLI|all]                Atualizar CLIs na camada compartilhada
   install-commands                   Instalar/reparar comandos em ~/.local/bin
   default-env AMBIENTE                Ambiente dos cli-* executados no host
@@ -1444,19 +1471,34 @@ def main(argv=None):
     if action in ('vault-encrypt', 'vault-decrypt'):
         path = Path(args[0]).expanduser().resolve() if args else ROOT / 'backups/vault.age'
         return encrypted(action, path)
+    if action == 'update':
+        import updater
+        updater.cmd_update(args, _self_module())
+        return
+    if action == 'autoupdate':
+        import updater
+        updater.cmd_autoupdate(args, _self_module())
+        return
     if action == 'pkg':
-        target = args.pop(0) if args and args[0] in env_names() else None
-        if target is None:
-            if args and args[0] in ('local', 'node', 'python'):
-                fail('Informe um ambiente: dev-pkg AMBIENTE ' + ' '.join(args))
-            target = next((e for e in env_names() if running(e)), next(iter(env_names()), None))
+        explicit_env = args.pop(0) if args and args[0] in env_names() else None
+        if explicit_env is None and args and args[0] in ('local', 'node', 'python'):
+            fail('Informe um ambiente: dev-pkg AMBIENTE ' + ' '.join(args))
+        if (explicit_env is None and args and args[0] in ('global', 'sync-skills', 'skills')
+                and not any(running(e) for e in env_names())):
+            settings()
+            import updater
+            return updater.run_container_script(_self_module(), 'dev-pkg', args)
+        target = explicit_env or next((e for e in env_names() if running(e)), next(iter(env_names()), None))
         if not target: fail('Crie um ambiente primeiro.')
         return exec_container(target, ['dev-pkg', *(args or ['status'])])
     if action == 'update-cli':
+        settings()
+        import updater
+        if any(str(a).startswith('-') for a in args):
+            updater.cmd_update(['--target', 'clis', *args], _self_module())
+            return
         target = args[0] if args else 'all'
-        env = next((e for e in env_names() if running(e)), next(iter(env_names()), None))
-        if not env: fail('Crie um ambiente primeiro.')
-        return exec_container(env, ['cli-update', target])
+        return updater.run_container_script(_self_module(), 'cli-update', [target])
     if action == 'mounts':
         for env in args or env_names():
             for item in env_config(env).get('mounts', []):

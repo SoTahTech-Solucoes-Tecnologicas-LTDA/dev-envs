@@ -1,32 +1,44 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+VAULT_ROOT="${VAULT_ROOT:-/vault}"
+SHARED_BASE="${VAULT_ROOT}/shared"
 TARGET="${1:-all}"
 
 update_pkg() {
     local name="$1"
     local pkg="$2"
     local bin="$3"
-    echo -e "\033[1;36m🔄 Atualizando ${name} (${pkg}) na camada global (/vault/shared/npm-global)...\033[0m"
+    echo -e "\033[1;36m🔄 Atualizando ${name} (${pkg}) na camada global (${SHARED_BASE}/npm-global)...\033[0m"
     local before_ver
     before_ver="$("${bin}" --version 2>/dev/null || echo 'N/A')"
-    mkdir -p /vault/shared/npm-global
-    NPM_CONFIG_PREFIX=/vault/shared/npm-global npm install -g "${pkg}@latest"
+    mkdir -p "${SHARED_BASE}/npm-global" "${SHARED_BASE}/cache/npm"
+    NPM_CONFIG_PREFIX="${SHARED_BASE}/npm-global" NPM_CONFIG_CACHE="${SHARED_BASE}/cache/npm" npm install -g "${pkg}@latest"
     local after_ver
-    after_ver="$(PATH="/vault/shared/npm-global/bin:${PATH}" "${bin}" --version 2>/dev/null || echo 'N/A')"
+    after_ver="$(PATH="${SHARED_BASE}/npm-global/bin:${PATH}" "${bin}" --version 2>/dev/null || echo 'N/A')"
     echo -e "\033[1;32m✔ ${name}: ${before_ver} -> ${after_ver} (disponível em todos os containers)\033[0m"
     echo ""
 }
 
 update_agy() {
-    mkdir -p /vault/shared/bin
-    # Seed the writable shared layer from the image, then let the native updater
-    # verify and replace it. No temporary installation paths enter shell profiles.
-    if [ ! -e /vault/shared/bin/agy ]; then
-        install -m 755 "$(command -v agy)" /vault/shared/bin/agy
+    mkdir -p "${SHARED_BASE}/bin"
+    local src stage
+    if [ -x "${SHARED_BASE}/bin/agy" ]; then
+        src="${SHARED_BASE}/bin/agy"
+    else
+        src="$(command -v agy)"
     fi
-    AGY_CLI_DISABLE_AUTO_UPDATE=false /vault/shared/bin/agy update
-    /vault/shared/bin/agy --version
+    # Stage in a temporary inode so active agy sessions never encounter ETXTBSY.
+    stage="$(mktemp -d "${SHARED_BASE}/bin/.agy-stage.XXXXXX")"
+    install -m 755 "$src" "${stage}/agy"
+    if AGY_CLI_DISABLE_AUTO_UPDATE=false "${stage}/agy" update; then
+        mv -f "${stage}/agy" "${SHARED_BASE}/bin/agy"
+        rm -rf "$stage"
+    else
+        rm -rf "$stage"
+        exit 1
+    fi
+    "${SHARED_BASE}/bin/agy" --version
     echo 'Antigravity CLI atualizado para todos os ambientes.'
 }
 
@@ -40,13 +52,16 @@ case "${TARGET}" in
     agy)
         update_agy
         ;;
+    gh)
+        exec "$(dirname "${BASH_SOURCE[0]}")/dev-update" gh 2>/dev/null || exec dev-update gh
+        ;;
     all)
         update_pkg "Claude Code" "@anthropic-ai/claude-code" "claude"
         update_pkg "OpenAI Codex" "@openai/codex" "codex"
         update_agy
         ;;
     *)
-        echo "Uso: cli-update [claude|codex|agy|all]"
+        echo "Uso: cli-update [claude|codex|agy|gh|all]"
         exit 1
         ;;
 esac

@@ -135,8 +135,10 @@ O host só precisa das dependências do controlador. Node, Python e CLIs de dese
 ```bash
 dev-pkg status
 dev-pkg global npm install typescript
+dev-pkg global pnpm add tsx
 dev-pkg global uv install ruff
 dev-pkg trabalho local npm install eslint
+dev-pkg trabalho local pnpm add prettier
 dev-pkg trabalho local uv install black
 dev-pkg trabalho node lts
 dev-pkg trabalho node reset
@@ -204,9 +206,22 @@ Por segurança, `dev-ctl prune` **não** remove imagens nomeadas sem uso, contai
 São três operações diferentes:
 
 ```bash
-# Atualizar Claude, Codex e agy na camada compartilhada.
+# Verificar atualizações de todo o ecossistema sem efeitos colaterais (CLIs, gh, git, uv/Python, pnpm/pnpx, npm, pipx, cargo).
+dev-ctl update --check
+dev-ctl update --check --json
+
+# Aplicar todas as atualizações na camada persistente (usa container efêmero --rm sem subir DinD se os ambientes estiverem parados).
+dev-ctl update
+dev-ctl update --target clis,gh,uv,pnpm
+
+# Controlar a atualização automática periódica (padrão: auto; use notify para apenas avisar, ou off para desligar).
+dev-ctl autoupdate status
+dev-ctl autoupdate enable
+dev-ctl autoupdate mode notify
+dev-ctl autoupdate mode auto
+
+# Atalho clássico somente para Claude, Codex e agy na camada compartilhada.
 dev-ctl update-cli all
-# Ou somente um: claude, codex ou agy.
 dev-ctl update-cli agy
 
 # Construir a imagem com o código atual de docker/.
@@ -215,7 +230,7 @@ dev-ctl build
 dev-ctl up all
 ```
 
-`update-cli` escolhe um ambiente em execução, ou o primeiro configurado, e pode iniciá-lo. Não atualiza os outros pacotes npm/uv nem o n8n-agent. Claude e Codex são atualizados pelo npm; o agy usa `agy update`. A mudança é compartilhada, mas uma instalação local pode prevalecer. Reabra processos das CLIs após atualizar.
+`dev-ctl update` verifica e atualiza CLIs de IA (`claude`, `codex`, `agy`), binários portáveis (`gh` e `uv`/`uvx` diretamente em `vault/shared/bin`, sem exigir rebuild da imagem), tools Python (`uv tool upgrade --all`, runtimes Python gerenciados pelo `uv` e `pipx`), pacotes globais/locais de `npm` e `pnpm`/`pnpx`, e crates `cargo` quando presentes, além de detectar sombreamento (*shadowing*) em `vault/_local/<ambiente>/` e gravar o relatório em `vault/_state/updates.json` (excluído de backups privados). Quando todos os containers estão parados, ele executa um container efêmero `--rm` sem iniciar o daemon DinD.
 
 `build --no-cache` refaz as etapas da imagem, sem recriar containers; use `up` depois. Isso não substitui ferramentas persistidas em `vault/shared` ou `vault/_local`. Para controlar versões, ajuste tanto a imagem quanto as camadas persistentes. O agy instalado na imagem usa o canal estável do instalador e não possui argumento de versão no Dockerfile atual. A opção Docker `--pull` pode ser passada ao build para buscar novamente as imagens base.
 
