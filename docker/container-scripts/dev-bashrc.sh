@@ -6,6 +6,7 @@ source "${DEV_COMMON:-/usr/local/lib/dev-envs/common.sh}"
 dev_defaults
 export NPM_CONFIG_PREFIX="${VAULT_ROOT}/_local/${ENV_NAME}/npm-global"
 export NPM_CONFIG_CACHE="${NPM_CONFIG_CACHE:-${VAULT_ROOT}/shared/cache/npm}"
+export PNPM_HOME="${VAULT_ROOT}/_local/${ENV_NAME}/pnpm"
 export N_PREFIX="${VAULT_ROOT}/_local/${ENV_NAME}/n"
 export UV_TOOL_DIR="${DEV_HOME}/.local/share/uv/tools"
 export UV_TOOL_BIN_DIR="${DEV_HOME}/.local/bin"
@@ -15,7 +16,7 @@ export UV_LINK_MODE="${UV_LINK_MODE:-copy}"
 export PIP_CACHE_DIR="${PIP_CACHE_DIR:-${VAULT_ROOT}/shared/cache/pip}"
 export CARGO_HOME="${CARGO_HOME:-${VAULT_ROOT}/_local/${ENV_NAME}/cargo}"
 export RUSTUP_HOME="${RUSTUP_HOME:-${VAULT_ROOT}/_local/${ENV_NAME}/rustup}"
-export PATH="${DEV_HOME}/.local/bin:${NPM_CONFIG_PREFIX}/bin:${N_PREFIX}/bin:${CARGO_HOME}/bin:${VAULT_ROOT}/shared/bin:${VAULT_ROOT}/shared/npm-global/bin:/usr/local/share/npm-global/bin:${PATH}"
+export PATH="${DEV_HOME}/.local/bin:${NPM_CONFIG_PREFIX}/bin:${PNPM_HOME}:${N_PREFIX}/bin:${CARGO_HOME}/bin:${VAULT_ROOT}/shared/bin:${VAULT_ROOT}/shared/pnpm:${VAULT_ROOT}/shared/npm-global/bin:/usr/local/share/npm-global/bin:${PATH}"
 export CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-${DEV_HOME}/.claude}"
 export CODEX_HOME="${CODEX_HOME:-${DEV_HOME}/.codex}"
 export GH_CONFIG_DIR="${GH_CONFIG_DIR:-${DEV_HOME}/.config/gh}"
@@ -28,6 +29,8 @@ export HISTSIZE=10000 HISTFILESIZE=20000
 shopt -s histappend
 alias global-npm='dev-pkg global npm'
 alias local-npm='dev-pkg local npm'
+alias global-pnpm='dev-pkg global pnpm'
+alias local-pnpm='dev-pkg local pnpm'
 alias global-uv='dev-pkg global uv'
 alias local-uv='dev-pkg local uv'
 

@@ -63,6 +63,8 @@ Repetir o setup mantém as definições dos ambientes existentes e suas contas; 
 | Montar pasta do computador | `dev-ctl mount trabalho ~/projetos/meu-app app` |
 | Abrir a pasta montada | `dev-ctl code trabalho /ext/app` |
 | Usar as contas no host | `with-env trabalho gh auth status` |
+| Verificar/atualizar todas as ferramentas | `dev-ctl update --check` / `dev-ctl update` |
+| Configurar modo de auto-update | `dev-ctl autoupdate status` (`mode auto\|notify\|off`) |
 | Inspecionar uso de disco | `dev-ctl disk` (`--deep`, `--json`) |
 | Limpar cache DinD e caches | `dev-ctl prune` (`--dry-run`) |
 | Ver todos os comandos | `dev-ctl help` |
@@ -89,7 +91,7 @@ Já usa a versão anterior? O [guia de migração sem apagar a origem](docs/MIGR
 
 ## O que está incluído
 
-- Node.js 22, npm, Python do Ubuntu, uv/uvx, Git, GitHub CLI, cliente Docker e Compose.
+- Node.js 22, npm, pnpm/pnpx, Python do Ubuntu, uv/uvx, Git, GitHub CLI, cliente Docker e Compose.
 - Claude Code, Codex e Antigravity CLI instalados na imagem, sem logins prévios.
 - Ferramentas globais em `vault/shared`; ferramentas locais por ambiente em `vault/_local`.
 - Caches compartilhados de `uv`, `pip` e `npm` em `vault/shared/cache` e controle automático de *build cache* nos daemons DinD (`docker_build_cache_limit`, padrão `10GB`), além de `dev-ctl disk` e `dev-ctl prune`.

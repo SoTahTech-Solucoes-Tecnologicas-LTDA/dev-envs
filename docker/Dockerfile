@@ -9,6 +9,7 @@ ARG USER_UID=1000
 ARG USER_GID=1000
 ARG CLAUDE_VERSION=latest
 ARG CODEX_VERSION=latest
+ARG PNPM_VERSION=latest
 # Match the actual host user, including machines whose UID is not 1000.
 RUN if [ "$(id -g vscode)" != "$USER_GID" ]; then \
         if getent group "$USER_GID" >/dev/null; then usermod -g "$USER_GID" vscode; \
@@ -19,8 +20,14 @@ RUN if [ "$(id -g vscode)" != "$USER_GID" ]; then \
 # Evita prompts interativos durante build
 ENV DEBIAN_FRONTEND=noninteractive
 
-# 1. Instala Node.js 22 LTS + Ferramentas essenciais de desenvolvimento e rede
+# 1. Instala Node.js 22 LTS + repositório oficial do GitHub CLI + ferramentas essenciais
 RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && mkdir -p -m 755 /etc/apt/keyrings \
+    && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+       -o /etc/apt/keyrings/githubcli-archive-keyring.gpg \
+    && chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+       > /etc/apt/sources.list.d/github-cli.list \
     && apt-get update && apt-get install -y --no-install-recommends \
        nodejs \
        python3 \
@@ -60,11 +67,12 @@ ENV PATH="/usr/local/share/npm-global/bin:/home/vscode/.local/bin:${PATH}"
 RUN mkdir -p /usr/local/share/npm-global \
     && chown -R vscode:$(id -gn vscode) /usr/local/share/npm-global
 
-# 3. Instala os CLIs oficiais como usuário vscode (UID/GID ajustados ao host)
+# 3. Instala os CLIs oficiais e pnpm/pnpx como usuário vscode (UID/GID ajustados ao host)
 USER vscode
 RUN npm install -g \
     "@anthropic-ai/claude-code@${CLAUDE_VERSION}" \
-    "@openai/codex@${CODEX_VERSION}"
+    "@openai/codex@${CODEX_VERSION}" \
+    "pnpm@${PNPM_VERSION}"
 
 # Native CLI installed outside ~/.local, which is mounted from the vault at runtime.
 RUN curl -fsSL https://antigravity.google/cli/install.sh -o /tmp/agy-install.sh \
@@ -91,6 +99,7 @@ COPY container-scripts/cli-run /usr/local/bin/cli-run
 COPY container-scripts/cli-profile /usr/local/bin/cli-profile
 COPY container-scripts/cli-login /usr/local/bin/cli-login
 COPY container-scripts/cli-update /usr/local/bin/cli-update
+COPY container-scripts/dev-update /usr/local/bin/dev-update
 COPY container-scripts/dev-extensions /usr/local/bin/dev-extensions
 COPY container-scripts/dev-pkg /usr/local/bin/dev-pkg
 COPY container-scripts/dev-bashrc.sh /etc/profile.d/dev-bashrc.sh
@@ -104,6 +113,7 @@ RUN chmod +x \
     /usr/local/bin/cli-profile \
     /usr/local/bin/cli-login \
     /usr/local/bin/cli-update \
+    /usr/local/bin/dev-update \
     /usr/local/bin/dev-extensions \
     /usr/local/bin/dev-pkg \
     /usr/local/bin/entrypoint.sh \
@@ -113,7 +123,8 @@ RUN chmod +x \
     && chown vscode:$(id -gn vscode) /home/vscode/.bashrc
 
 # 5. Define variáveis padrão de diretórios de configuração (apontando para symlinks gerenciados)
-ENV PATH="/home/vscode/.local/bin:/vault/shared/bin:/vault/shared/npm-global/bin:/usr/local/share/npm-global/bin:${PATH}"
+ENV PNPM_HOME=/vault/shared/pnpm
+ENV PATH="/home/vscode/.local/bin:/vault/shared/bin:/vault/shared/pnpm:/vault/shared/npm-global/bin:/usr/local/share/npm-global/bin:${PATH}"
 ENV AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
 ENV AGY_CLI_DISABLE_AUTO_UPDATE=true
 ENV CLAUDE_CONFIG_DIR=/home/vscode/.claude
