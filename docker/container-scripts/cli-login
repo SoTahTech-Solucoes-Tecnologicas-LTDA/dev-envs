@@ -2,7 +2,12 @@
 set -euo pipefail
 source "${DEV_COMMON:-/usr/local/lib/dev-envs/common.sh}"
 cli="$(dev_cli "${1:-}")"
-profile="${2:-}"
+shift
+profile=""
+if [[ "${1:-}" != -* ]] && [ "$#" -gt 0 ]; then
+    profile="$1"
+    shift
+fi
 if [ -z "$profile" ]; then
     case "$cli" in
         claude) profile="$(basename "$(readlink -f "${CLAUDE_CONFIG_DIR:-${DEV_HOME}/.claude}")")" ;;
@@ -13,24 +18,110 @@ if [ -z "$profile" ]; then
         gh) profile="$(basename "$(readlink -f "${GH_CONFIG_DIR:-${DEV_HOME}/.config/gh}")")" ;;
     esac
 fi
+login_args=()
+stdin_secret=false
+invalid_option() {
+    echo "Opção de login inválida para ${cli}: $1" >&2
+    exit 2
+}
+
+case "$cli" in
+    codex)
+        if [ "$#" -eq 0 ]; then
+            if [ "${HOST_NETWORK_LOGIN:-false}" != true ]; then
+                login_args+=(--device-auth)
+            fi
+        elif [ "$#" -eq 1 ]; then
+            case "$1" in
+                --device-auth|--code) login_args+=(--device-auth) ;;
+                --with-api-key|--with-access-token)
+                    login_args+=("$1")
+                    stdin_secret=true
+                    ;;
+                *) invalid_option "$1" ;;
+            esac
+        else
+            echo 'Escolha apenas um modo de login do Codex.' >&2
+            exit 2
+        fi
+        ;;
+    claude)
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --console|--claudeai|--sso|--email=*) login_args+=("$1"); shift ;;
+                --email)
+                    [ "$#" -ge 2 ] || invalid_option "$1 (falta EMAIL)"
+                    login_args+=("$1" "$2"); shift 2
+                    ;;
+                *) invalid_option "$1" ;;
+            esac
+        done
+        ;;
+    agy)
+        [ "$#" -eq 0 ] || invalid_option "$1"
+        ;;
+    gh)
+        hostname=github.com
+        protocol=https
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --hostname|--git-protocol|--scopes)
+                    [ "$#" -ge 2 ] || invalid_option "$1 (falta valor)"
+                    case "$1" in
+                        --hostname) hostname="$2" ;;
+                        --git-protocol) protocol="$2" ;;
+                        --scopes) login_args+=("$1" "$2") ;;
+                    esac
+                    shift 2
+                    ;;
+                --hostname=*) hostname="${1#*=}"; shift ;;
+                --git-protocol=*) protocol="${1#*=}"; shift ;;
+                --scopes=*|--web) login_args+=("$1"); shift ;;
+                --with-token) login_args+=("$1"); stdin_secret=true; shift ;;
+                *) invalid_option "$1" ;;
+            esac
+        done
+        case "$protocol" in https|ssh) ;; *) invalid_option "--git-protocol=$protocol" ;; esac
+        ;;
+esac
+if [ "$stdin_secret" = true ] && [ -t 0 ]; then
+    echo 'Forneça a credencial pelo stdin com pipe ou redirecionamento de arquivo.' >&2
+    exit 2
+fi
+
 dev_name "$profile"
 dev_ensure_profile "$cli" "$profile"
 [ "$cli" = agy ] || dev_profile_context "$cli" "$profile"
 echo "Login ${cli}: ${profile}"
 case "$cli" in
-    claude) claude auth login; claude auth status ;;
+    claude)
+        claude auth login "${login_args[@]}"
+        claude auth status
+        ;;
     codex)
-        if [ "${HOST_NETWORK_LOGIN:-false}" = true ]; then codex login; else codex login --device-auth; fi
+        codex login "${login_args[@]}"
         codex login status
         ;;
     agy)
         AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy acp --gemini-dir "${VAULT_ROOT}/agy/${profile}/.gemini" --login
         ;;
     gh)
+        unset GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+        if [ "$protocol" = ssh ]; then
+            # gh may offer to generate or upload SSH keys during interactive login.
+            # Give it the selected profile's keys, even when another profile is active.
+            ssh_dir="${VAULT_ROOT}/ssh/${profile}"
+            mkdir -p "$ssh_dir"
+            chmod 700 "$ssh_dir"
+            login_home="$(mktemp -d)"
+            trap 'rm -rf -- "$login_home"' EXIT
+            ln -s "$ssh_dir" "$login_home/.ssh"
+            export HOME="$login_home"
+        fi
         echo 'O token ficará no cofre local, protegido pelas permissões do usuário.'
-        gh auth login --insecure-storage --git-protocol https --hostname github.com
-        gh auth setup-git --hostname github.com
-        gh auth status
+        gh auth login --insecure-storage --git-protocol "$protocol" --hostname "$hostname" "${login_args[@]}"
+        gh auth setup-git --hostname "$hostname"
+        gh auth status --hostname "$hostname"
         echo 'Identidade de commits: dev-ctl identity PERFIL "Seu Nome" "voce@example.com" (no host).'
         ;;
 esac

@@ -683,17 +683,13 @@ def command_dispatch(invoked, args):
         if explicit is not None:
             env_config(explicit)
         return main(['update-cli', *args])
+    if invoked == 'cli-login':
+        return login(args, wrapper=True, explicit=explicit)
     env = selected_env(explicit)
     if invoked == 'switch-cli':
         return main(['switch', env, *args])
     if invoked == 'cli-profile':
         return main(['profile', *args])
-    if invoked == 'cli-login':
-        if not args:
-            fail('Uso: cli-login [--env AMBIENTE] CLI [PERFIL]')
-        cli = cli_name(args[0])
-        profile = args[1] if len(args) > 1 else active_profiles(env)[cli]
-        return main(['login', cli, profile])
     if invoked in ('cli-status', 'cli-run', 'dev-extensions'):
         return exec_container(env, [invoked, *args],
                               interactive=invoked == 'cli-run' and sys.stdin.isatty() and sys.stdout.isatty())
@@ -887,6 +883,105 @@ def host_command(env, command):
     if key.exists():
         context['GIT_SSH_COMMAND'] = 'ssh -F /dev/null -o IdentityAgent=none -i ' + shlex.quote(str(key)) + ' -o IdentitiesOnly=yes'
     execute(command or ['bash', '--noprofile', '--norc'], env=context)
+
+
+def login(args, wrapper=False, explicit=None):
+    prog = 'cli-login [--env AMBIENTE]' if wrapper else 'dev-ctl login'
+    parser = argparse.ArgumentParser(prog=prog, allow_abbrev=False,
+                                     description='Autenticar um CLI no cofre em container temporário.')
+    subparsers = parser.add_subparsers(dest='cli', required=True, metavar='{claude,codex,agy,gh}')
+    for cli in CLIS:
+        sub = subparsers.add_parser(cli, aliases=['git', 'github'] if cli == 'gh' else [],
+                                    allow_abbrev=False)
+        sub.set_defaults(cli=cli)
+        sub.add_argument('profile', metavar='PERFIL', type=name, nargs='?' if wrapper else None)
+        if cli == 'codex':
+            mode = sub.add_mutually_exclusive_group()
+            mode.add_argument('--device-auth', '--code', dest='mode', action='store_const',
+                              const='--device-auth', help='Autenticação remota por código')
+            mode.add_argument('--with-api-key', dest='mode', action='store_const',
+                              const='--with-api-key', help='Ler chave de API pelo stdin')
+            mode.add_argument('--with-access-token', dest='mode', action='store_const',
+                              const='--with-access-token', help='Ler access token pelo stdin')
+        elif cli == 'claude':
+            account = sub.add_mutually_exclusive_group()
+            account.add_argument('--console', dest='account', action='store_const', const='--console')
+            account.add_argument('--claudeai', dest='account', action='store_const', const='--claudeai')
+            sub.add_argument('--sso', action='store_true')
+            sub.add_argument('--email', metavar='EMAIL')
+        elif cli == 'gh':
+            mode = sub.add_mutually_exclusive_group()
+            mode.add_argument('--with-token', action='store_true', help='Ler token pelo stdin')
+            mode.add_argument('--web', action='store_true', help='Autenticação pelo navegador com código')
+            sub.add_argument('--git-protocol', choices=('https', 'ssh'), default='https')
+            sub.add_argument('--hostname', default='github.com')
+            sub.add_argument('--scopes', action='append', default=[], metavar='ESCOPO[,ESCOPO...]')
+
+    opts = parser.parse_args(args)
+    cli = opts.cli
+    cli_args = []
+    stdin_secret = False
+    host_network = False
+    if cli == 'codex':
+        if opts.mode:
+            cli_args.append(opts.mode)
+        stdin_secret = opts.mode in ('--with-api-key', '--with-access-token')
+        host_network = opts.mode is None
+    elif cli == 'claude':
+        if opts.account:
+            cli_args.append(opts.account)
+        if opts.sso:
+            cli_args.append('--sso')
+        if opts.email is not None:
+            cli_args.extend(['--email', opts.email])
+    elif cli == 'gh':
+        if opts.with_token and opts.scopes:
+            parser.error('--with-token não pode ser combinado com --scopes.')
+        cli_args.extend(['--git-protocol', opts.git_protocol, '--hostname', opts.hostname])
+        for scope in opts.scopes:
+            cli_args.extend(['--scopes', scope])
+        if opts.with_token:
+            cli_args.append('--with-token')
+        if opts.web:
+            cli_args.append('--web')
+        stdin_secret = opts.with_token
+    if stdin_secret and sys.stdin.isatty():
+        parser.error('Forneça a credencial pelo stdin com pipe ou redirecionamento de arquivo.')
+
+    profile = opts.profile
+    if profile is None or explicit is not None:
+        env = selected_env(explicit)
+        if profile is None:
+            profile = active_profiles(env)[cli]
+
+    docker_ready()
+    ensure_profile(cli, profile)
+    image = settings()['image']
+    try:
+        execute(['docker', 'image', 'inspect', image], capture=True, stderr=subprocess.DEVNULL)
+    except subprocess.CalledProcessError:
+        build()
+
+    # Run the current login script even with an older image. The normal entrypoint
+    # initializes development state and services that a temporary login does not need.
+    mounts = []
+    for source, target, readonly in (
+        (ROOT / 'vault', '/vault', False),
+        (ROOT / 'docker/container-scripts/cli-login', '/usr/local/bin/cli-login', True),
+    ):
+        mount_argument = io.StringIO()
+        fields = ['type=bind', 'src=' + str(source), 'dst=' + target]
+        if readonly:
+            fields.append('readonly')
+        csv.writer(mount_argument, lineterminator='').writerow(fields)
+        mounts.extend(['--mount', mount_argument.getvalue()])
+
+    terminal = ['-t'] if not stdin_secret and sys.stdin.isatty() and sys.stdout.isatty() else []
+    return execute(['docker', 'run', '--rm', '-i', *terminal,
+                    '--network', 'host' if host_network else 'bridge',
+                    '--user', f'{os.getuid()}:{os.getgid()}', *mounts,
+                    '-e', 'ENV_NAME=login', '-e', 'HOST_NETWORK_LOGIN=' + str(host_network).lower(),
+                    '--entrypoint', '/usr/local/bin/cli-login', image, cli, profile, *cli_args])
 
 
 def import_host(cli, profile):
@@ -1375,7 +1470,14 @@ def main(argv=None):
   profile add CLI PERFIL              Criar perfil (claude|codex|agy|gh)
   profile list                       Listar perfis
   switch AMBIENTE CLI PERFIL          Seleção persistente
-  login CLI PERFIL                    Login em container temporário
+  login CLI PERFIL [opções]           Login em container temporário
+    login codex PERFIL --device-auth  Login remoto por código (alias --code)
+    login codex PERFIL --with-api-key | --with-access-token (stdin)
+    login claude PERFIL [--console|--claudeai] [--sso] [--email EMAIL]
+    login gh PERFIL [--web|--with-token] [--git-protocol https|ssh]
+                    [--hostname HOST] [--scopes ESCOPO,...]
+    login agy PERFIL                  Login com código no navegador
+    login CLI --help                   Opções específicas de cada CLI
   import-host CLI PERFIL              Importar só arquivos de autenticação
   identity PERFIL NOME EMAIL          Configurar identidade Git (perfil gh)
   ssh-key PERFIL ARQUIVO              Copiar chave dedicada ao cofre
@@ -1451,17 +1553,8 @@ def main(argv=None):
         return
     if action == 'ssh-alias':
         return ssh_alias(args)
-    if action == 'login' and len(args) == 2:
-        cli, profile = cli_name(args[0]), name(args[1])
-        docker_ready(); ensure_profile(cli, profile)
-        # Use the same image build as normal environments; never mount host credentials.
-        try: execute(['docker', 'image', 'inspect', settings()['image']], capture=True, stderr=subprocess.DEVNULL)
-        except subprocess.CalledProcessError: build()
-        mount_argument = io.StringIO()
-        csv.writer(mount_argument, lineterminator='').writerow(['type=bind', 'src=' + str(ROOT / 'vault'), 'dst=/vault'])
-        return execute(['docker', 'run', '--rm', '-it', '--network', 'host',
-            '--user', f'{os.getuid()}:{os.getgid()}', '--mount', mount_argument.getvalue(),
-            '-e', 'ENV_NAME=login', '-e', 'HOST_NETWORK_LOGIN=true', settings()['image'], 'cli-login', cli, profile])
+    if action == 'login':
+        return login(args)
     if action in ('backup', 'export-kit'):
         timestamp = dt.datetime.now().strftime('%Y%m%d-%H%M%S')
         output = Path(args[0]) if args else ROOT / 'backups' / f'{action}-{timestamp}.tar.gz'

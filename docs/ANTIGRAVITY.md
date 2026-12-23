@@ -14,7 +14,9 @@ dev-ctl enter pessoal
 agy
 ```
 
-O login usa `agy acp --gemini-dir CAMINHO --login`, a entrada de autenticação do próprio CLI, com um caminho explícito para o perfil. Siga as instruções de autenticação exibidas no terminal. O container temporário de login usa rede do host para permitir callbacks do navegador.
+O login usa `agy acp --gemini-dir CAMINHO --login`, a entrada de autenticação do próprio CLI, com um caminho explícito para o perfil. No agy 1.5.25, o terminal exibe um link de autorização que pode ser aberto em outra máquina. Após autorizar a conta, copie o código de autorização ou a URL completa da página de retorno e cole no prompt do terminal remoto. O container de login usa a rede bridge do Docker. Esse fluxo dispensa um callback local.
+
+Para uma sessão SSH, rode `dev-ctl login agy pessoal` normalmente ou `cli-login agy pessoal` no host. O agy usa o próprio fluxo interativo. Se sua versão do agy não oferecer o prompt manual, autentique no host Linux e use a [importação de conta](#importar-uma-conta-já-conectada-no-linux).
 
 Os exemplos pressupõem que o ambiente `pessoal` já existe. `profile add` cria um perfil vazio no cofre, não um ambiente; use `new-env` para criar o ambiente se necessário.
 
