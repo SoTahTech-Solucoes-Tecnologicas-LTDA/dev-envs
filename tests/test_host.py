@@ -197,6 +197,105 @@ class HostTests(unittest.TestCase):
             app.command_dispatch('cli-run', ['codex', 'one', 'printf', '%s', 'literal arg'])
         self.assertEqual(run.call_args.args, ('one', ['cli-run', 'codex', 'one', 'printf', '%s', 'literal arg']))
 
+    def test_codex_login_preserves_local_callback_and_supports_remote_code(self):
+        with patch.object(app, 'docker_ready'), patch.object(app, 'execute') as run, \
+                patch('sys.stdin.isatty', return_value=True), patch('sys.stdout.isatty', return_value=True):
+            app.main(['login', 'codex', 'pessoal'])
+            command = run.call_args.args[0]
+            self.assertEqual(command[command.index('--network') + 1], 'host')
+            self.assertIn('HOST_NETWORK_LOGIN=true', command)
+            self.assertIn('-t', command)
+            self.assertEqual(command[-3:], ['unit-test:latest', 'codex', 'pessoal'])
+            app.main(['login', 'codex', 'pessoal', '--device-auth'])
+            command = run.call_args.args[0]
+            self.assertEqual(command[command.index('--network') + 1], 'bridge')
+            self.assertIn('HOST_NETWORK_LOGIN=false', command)
+            self.assertIn('-t', command)
+            self.assertEqual(command[-4:], ['unit-test:latest', 'codex', 'pessoal', '--device-auth'])
+            self.assertEqual(command[command.index('--entrypoint') + 1], '/usr/local/bin/cli-login')
+            self.assertTrue(any('dst=/usr/local/bin/cli-login,readonly' in arg for arg in command))
+
+    def test_login_secret_modes_keep_stdin_open_without_allocating_tty(self):
+        cases = [('codex', '--with-api-key'), ('codex', '--with-access-token'), ('gh', '--with-token')]
+        with patch.object(app, 'docker_ready'), patch.object(app, 'execute') as run, \
+                patch('sys.stdin.isatty', return_value=False), patch('sys.stdout.isatty', return_value=True):
+            for cli, mode in cases:
+                with self.subTest(cli=cli, mode=mode):
+                    app.main(['login', cli, 'pessoal', mode])
+                    command = run.call_args.args[0]
+                    self.assertIn('-i', command)
+                    self.assertNotIn('-t', command)
+                    self.assertIn('HOST_NETWORK_LOGIN=false', command)
+                    self.assertEqual(command[-1], mode)
+                    self.assertEqual(run.call_args.kwargs, {})
+
+    def test_login_wrapper_forwards_options_and_uses_active_profile(self):
+        self.new('one'); self.new('two', profiles={'codex': 'pesquisa'})
+        app.main(['default-env', 'one'])
+        with patch.object(app, 'docker_ready'), patch.object(app, 'execute') as run:
+            app.command_dispatch('cli-login', ['codex', '--device-auth'])
+            self.assertEqual(run.call_args.args[0][-3:], ['codex', 'one', '--device-auth'])
+            app.command_dispatch('cli-login', ['--env', 'two', 'codex', '--code'])
+            self.assertEqual(run.call_args.args[0][-3:], ['codex', 'pesquisa', '--device-auth'])
+            app.command_dispatch('cli-login', ['codex', 'explicit', '--device-auth'])
+            self.assertEqual(run.call_args.args[0][-3:], ['codex', 'explicit', '--device-auth'])
+
+    def test_login_forwards_provider_specific_options(self):
+        with patch.object(app, 'docker_ready'), patch.object(app, 'execute') as run:
+            app.main(['login', 'claude', 'pessoal', '--console', '--sso', '--email', 'dev@example.com'])
+            self.assertEqual(run.call_args.args[0][-6:],
+                             ['claude', 'pessoal', '--console', '--sso', '--email', 'dev@example.com'])
+            self.assertIn('HOST_NETWORK_LOGIN=false', run.call_args.args[0])
+            app.main(['login', 'github', 'pessoal', '--git-protocol', 'ssh',
+                      '--hostname', 'github.example.com', '--scopes', 'repo,read:org', '--web'])
+            self.assertEqual(run.call_args.args[0][-9:],
+                             ['gh', 'pessoal', '--git-protocol', 'ssh', '--hostname',
+                              'github.example.com', '--scopes', 'repo,read:org', '--web'])
+            app.main(['login', 'agy', 'pessoal'])
+            self.assertEqual(run.call_args.args[0][-2:], ['agy', 'pessoal'])
+            self.assertIn('HOST_NETWORK_LOGIN=false', run.call_args.args[0])
+
+    def test_login_rejects_invalid_options_before_accessing_docker_or_profiles(self):
+        cases = [
+            ['login', 'codex', 'pessoal', '--invalid'],
+            ['login', 'codex', 'pessoal', '--device-auth', '--with-api-key'],
+            ['login', 'claude', 'pessoal', '--device-auth'],
+            ['login', 'gh', 'pessoal', '--git-protocol', 'ftp'],
+            ['login', 'gh', 'pessoal', '--with-token', '--scopes', 'repo'],
+            ['login', 'agy', 'pessoal', '--device-auth'],
+            ['login', 'codex'],
+        ]
+        with patch.object(app, 'docker_ready') as ready:
+            for args in cases:
+                with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()) as errors:
+                    with self.assertRaises(SystemExit) as result:
+                        app.main(args)
+                    self.assertEqual(result.exception.code, 2)
+                    self.assertIn('usage: dev-ctl login', errors.getvalue())
+                    self.assertNotIn('Ambiente não encontrado', errors.getvalue())
+            with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
+                app.command_dispatch('cli-login', ['codex', '--invalid'])
+            self.assertIn('usage: cli-login', errors.getvalue())
+            ready.assert_not_called()
+        self.assertFalse((self.root / 'vault').exists())
+
+    def test_login_help_and_explicit_wrapper_profile_do_not_require_environment(self):
+        with patch.object(app, 'docker_ready') as ready:
+            with self.assertRaises(SystemExit) as result:
+                app.command_dispatch('cli-login', ['codex', '--help'])
+            self.assertEqual(result.exception.code, 0)
+            ready.assert_not_called()
+        with patch.object(app, 'docker_ready'), patch.object(app, 'execute') as run:
+            app.command_dispatch('cli-login', ['codex', 'pessoal', '--device-auth'])
+        self.assertEqual(run.call_args.args[0][-3:], ['codex', 'pessoal', '--device-auth'])
+
+    def test_login_secret_modes_reject_tty_stdin(self):
+        with patch.object(app, 'docker_ready') as ready, patch('sys.stdin.isatty', return_value=True), \
+                contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
+            app.main(['login', 'codex', 'pessoal', '--with-api-key'])
+        ready.assert_not_called()
+        self.assertIn('stdin', errors.getvalue())
+
     def test_gitignore_covers_arbitrary_profiles_and_encrypted_backups(self):
         shutil.copyfile(SOURCE / '.gitignore', self.root / '.gitignore')
         subprocess.run(['git', 'init', '--quiet', '--template=', str(self.root)], check=True)

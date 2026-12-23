@@ -32,7 +32,53 @@ dev-ctl switch laboratorio codex pesquisa
 
 O segundo ambiente herda a associação atual dos perfis, sem copiar os tokens. A herança não monta os projetos do outro ambiente. `new-env` sem base cria perfis próprios. A existência de uma pasta de perfil não significa que o login está válido.
 
-Para autenticar, use `dev-ctl login CLI PERFIL`. Ele abre um container temporário com rede do host para os callbacks OAuth, monta somente o cofre desta instalação e não acessa seus projetos. `cli-login` funciona também dentro de um ambiente; Codex usa autenticação por dispositivo nesse caso. Autentique manualmente na conta desejada. Logins e renovações continuam sujeitos às regras de cada provedor.
+### Autenticação local e remota
+
+Use `dev-ctl login CLI PERFIL [opções]` para autenticar a conta desejada no cofre. O controlador abre um container temporário com o cofre e o script de login da versão atual do projeto. O login padrão do Codex usa a rede do host para o callback OAuth em localhost. Os demais fluxos usam a rede bridge do Docker e funcionam em sessões SSH com acesso à internet. A execução temporária usa a imagem instalada e dispensa reinicializar os ambientes de desenvolvimento.
+
+| CLI | Modos e opções |
+| --- | --- |
+| Codex | Sem opções: OAuth local (callback na porta 1455). `--device-auth` (alias `--code`): código por dispositivo. `--with-api-key` ou `--with-access-token`: entrada padrão. Escolha um modo por vez. |
+| Claude | Login pela conta Claude (padrão ou `--claudeai`), Anthropic Console (`--console`), autenticação SSO (`--sso`) e preenchimento do e-mail (`--email EMAIL`). |
+| GitHub CLI | Login interativo com código no navegador (ou `--web`), ou PAT via `--with-token`. Opções: `--hostname HOST` (padrão `github.com`), `--git-protocol https\|ssh` (padrão `https`) e `--scopes ESCOPO[,ESCOPO...]` para o fluxo OAuth. |
+| Antigravity | Login interativo com URL e código colado no terminal, conforme a versão do CLI. Veja também [importação de uma conta agy do host](ANTIGRAVITY.md). |
+
+Em uma sessão SSH, por exemplo:
+
+```bash
+dev-ctl login codex pesquisa --device-auth
+dev-ctl login claude trabalho --console --email dev@example.com
+dev-ctl login claude trabalho --sso
+dev-ctl login gh trabalho --web --scopes repo,read:org
+dev-ctl login gh trabalho --hostname git.example.com --git-protocol ssh
+dev-ctl login agy pessoal
+```
+
+Para Codex, abra o endereço exibido e informe o código no navegador. A conta ou organização ChatGPT precisa permitir autenticação por dispositivo. Para Claude, abra a URL informada e cole o código quando o CLI solicitar. Para GitHub, escolha o fluxo pelo navegador e informe o código exibido. Para Antigravity, abra o link e cole o código de autorização ou a URL completa da página de retorno no terminal. Os fluxos manuais foram observados em Claude 2.1.337 e agy 1.5.25.
+
+O login padrão do Codex pressupõe que o navegador alcance o localhost do host. Caso o navegador esteja em outra máquina, prefira `--device-auth`.
+
+Para os modos por credencial, passe o valor exclusivamente pela entrada padrão, por pipe ou arquivo protegido. O Docker mantém o stdin aberto sem alocar um pseudo-terminal nesses modos.
+
+```bash
+printenv OPENAI_API_KEY | dev-ctl login codex pesquisa --with-api-key
+printenv CODEX_ACCESS_TOKEN | dev-ctl login codex pesquisa --with-access-token
+printenv GH_TOKEN | dev-ctl login gh trabalho --with-token
+dev-ctl login gh trabalho --with-token < token.txt
+```
+
+Os exemplos usam credenciais existentes nas variáveis de ambiente ou em um arquivo privado. API keys do Codex usam cobrança da API. O `--with-token` do GitHub CLI 2.45 aceita um PAT clássico com os escopos `repo`, `read:org` e `gist`. As opções `--scopes` e `--web` são exclusivas do fluxo OAuth. O login gh mantém o token em arquivo no cofre (`--insecure-storage`) e configura o helper Git para o hostname escolhido. No fluxo SSH, as chaves oferecidas ou geradas pelo gh pertencem ao perfil selecionado. Também é possível manter suas chaves dedicadas via `dev-ctl ssh-key`.
+
+No host, `cli-login [--env AMBIENTE] CLI [PERFIL] [opções]` aceita as mesmas opções. Se omitir o perfil, usa o perfil ativo do ambiente selecionado:
+
+```bash
+cli-login --env trabalho codex --device-auth
+cli-login gh trabalho --web
+```
+
+Consulte `dev-ctl login CLI --help` ou `cli-login CLI --help` para as opções de cada CLI. Dentro de um ambiente com os scripts atualizados, `cli-login` também aceita esses modos e o Codex usa autenticação por dispositivo por padrão. Logins e renovações continuam sujeitos às regras de cada provedor.
+
+Referências: [autenticação do Codex](https://developers.openai.com/codex/auth/), [Claude Code CLI](https://code.claude.com/docs/en/cli-reference), [gh auth login](https://cli.github.com/manual/gh_auth_login) e [autenticação do Antigravity](https://antigravity.google/docs/install/).
 
 ## 3. Três formas de selecionar contas
 
@@ -250,7 +296,7 @@ A seleção de ambiente depende do comando:
 | `dev-pkg` | Nome do ambiente antes da operação; sem nome, escolha automática descrita na seção de pacotes |
 | `dev-<nome>` / `code-<nome>` | Ambiente fixado no nome do comando |
 
-`--env` é reconhecido no início dos wrappers, não como opção geral de `dev-ctl`. Em `cli-update` e `cli-profile`, ele não restringe a operação ao ambiente indicado. `cli-login` continua usando o container temporário de autenticação. `use-cli` é uma função dentro do container e altera somente sua aba Bash; use `with-env` para um contexto no host.
+`--env` é reconhecido no início dos wrappers, não como opção geral de `dev-ctl`. Em `cli-update` e `cli-profile`, ele não restringe a operação ao ambiente indicado. `cli-login` usa o ambiente para descobrir o perfil quando ele é omitido e executa a autenticação em um container temporário. `use-cli` é uma função dentro do container e altera somente sua aba Bash; use `with-env` para um contexto no host.
 
 `dev-ctl run AMBIENTE COMANDO ...` não aloca TTY nem mantém stdin interativo. Use-o para versões, consultas e automações. Para o terminal interativo do agy e outras CLIs, use `dev-ctl enter AMBIENTE` e execute a ferramenta ali. No host, `cli-run` aloca terminal quando a própria chamada está em um terminal interativo.
 

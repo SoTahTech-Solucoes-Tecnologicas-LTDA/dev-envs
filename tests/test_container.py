@@ -82,6 +82,82 @@ class ContainerScripts(unittest.TestCase):
         self.assertIn('1\nacp\n--gemini-dir\n' + str(self.vault / 'agy/account-b/.gemini') + '\n--login', result)
         self.assertEqual((self.home / '.gemini').resolve(), self.vault / 'agy/account-a/.gemini')
 
+    def test_codex_login_modes_and_stdin(self):
+        self.start()
+        binary = self.bin / 'codex'
+        binary.write_text(
+            '#!/usr/bin/env bash\nset -eu\nprintf "%s\\n" "$CODEX_HOME" "$@"\n'
+            'case "${2:-}" in --with-api-key|--with-access-token) '
+            'test "$(cat)" = "test-credential";; esac\n'
+        )
+        binary.chmod(0o755)
+        self.env['HOST_NETWORK_LOGIN'] = 'true'
+        for flags, expected in [((), ''), (('--device-auth',), '\n--device-auth'),
+                                (('--code',), '\n--device-auth')]:
+            with self.subTest(flags=flags):
+                result = self.run_script(SCRIPTS / 'cli-login', 'codex', 'account-b', *flags)
+                self.assertIn(str(self.vault / 'codex/account-b') + '\nlogin' + expected + '\n', result)
+                self.assertTrue(result.endswith('login\nstatus'))
+        self.env['HOST_NETWORK_LOGIN'] = 'false'
+        result = self.run_script(SCRIPTS / 'cli-login', 'codex')
+        self.assertIn(str(self.vault / 'codex/account-a') + '\nlogin\n--device-auth', result)
+        for flag in ('--with-api-key', '--with-access-token'):
+            result = subprocess.check_output(
+                ['bash', str(SCRIPTS / 'cli-login'), 'codex', 'account-b', flag],
+                env=self.env, text=True, input='test-credential\n')
+            self.assertIn('login\n' + flag + '\n', result)
+            self.assertNotIn('test-credential', result)
+        self.assertEqual((self.home / '.codex').resolve(), self.vault / 'codex/account-a')
+
+    def test_claude_login_passes_flags_without_switching_active_profile(self):
+        self.start()
+        binary = self.bin / 'claude'
+        binary.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$CLAUDE_CONFIG_DIR" "$@"\n')
+        binary.chmod(0o755)
+        result = self.run_script(SCRIPTS / 'cli-login', 'claude', 'account-b',
+                                 '--console', '--sso', '--email', 'dev@example.com')
+        self.assertIn(str(self.vault / 'claude/account-b') +
+                      '\nauth\nlogin\n--console\n--sso\n--email\ndev@example.com', result)
+        self.assertTrue(result.endswith('auth\nstatus'))
+        self.assertEqual((self.home / '.claude').resolve(), self.vault / 'claude/account-a')
+
+    def test_gh_login_uses_selected_hostname_protocol_and_stdin(self):
+        self.start()
+        binary = self.bin / 'gh'
+        binary.write_text(
+            '#!/usr/bin/env bash\nset -eu\nprintf "%s\\n" "$GH_CONFIG_DIR" "$@"\n'
+            'test -z "${GH_ENTERPRISE_TOKEN:-}"\n'
+            'if [[ "$*" == *--with-token* ]]; then test "$(cat)" = "test-credential"; fi\n'
+            'if [[ "$*" == *"--git-protocol ssh"* ]]; then '
+            'test "$(readlink -f "$HOME/.ssh")" = "$VAULT_ROOT/ssh/account-b"; fi\n'
+        )
+        binary.chmod(0o755)
+        self.env['GH_ENTERPRISE_TOKEN'] = 'ignored'
+        result = self.run_script(SCRIPTS / 'cli-login', 'gh', 'account-a')
+        self.assertIn('login\n--insecure-storage\n--git-protocol\nhttps\n--hostname\ngithub.com', result)
+        result = self.run_script(SCRIPTS / 'cli-login', 'gh', 'account-b', '--git-protocol', 'ssh',
+                                 '--hostname', 'git.example.com', '--scopes', 'repo,read:org', '--web')
+        self.assertIn(str(self.vault / 'gh/account-b') + '\nauth\nlogin\n--insecure-storage\n'
+                      '--git-protocol\nssh\n--hostname\ngit.example.com\n--scopes\nrepo,read:org\n--web', result)
+        self.assertIn('auth\nsetup-git\n--hostname\ngit.example.com', result)
+        self.assertIn('auth\nstatus\n--hostname\ngit.example.com', result)
+        self.assertEqual((self.home / '.ssh').resolve(), self.vault / 'ssh/account-a')
+        result = subprocess.check_output(
+            ['bash', str(SCRIPTS / 'cli-login'), 'gh', 'account-b', '--with-token'],
+            env=self.env, text=True, input='test-credential\n')
+        self.assertIn('--with-token', result)
+        self.assertNotIn('test-credential', result)
+
+    def test_login_rejects_unsupported_flags(self):
+        for cli, flag in [('codex', '--unknown'), ('claude', '--device-auth'),
+                          ('agy', '--device-auth'), ('gh', '--unknown')]:
+            with self.subTest(cli=cli):
+                result = subprocess.run(['bash', str(SCRIPTS / 'cli-login'), cli, 'account-b', flag],
+                                        env=self.env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('Opção de login inválida', result.stderr)
+                self.assertFalse((self.vault / cli / 'account-b').exists())
+
     def test_state_cannot_execute_shell(self):
         self.start()
         state = self.vault / '_state/sample.env'

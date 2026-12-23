@@ -104,6 +104,29 @@ O pacote privado exclui os projetos de `workspaces/`, as camadas `vault/shared`,
 
 Para selecionar o ambiente dos `cli-*` no host, use `dev-ctl default-env trabalho`. Para migrar a versão antiga sem apagá-la, siga [este guia](docs/MIGRAR-INSTALACAO-ANTIGA.md).
 
+## Login a partir de outra máquina (SSH)
+
+```bash
+dev-ctl login codex pesquisa --device-auth  # Informe o código no navegador.
+cli-login codex pesquisa --code             # Mesmo fluxo pelo wrapper no host.
+dev-ctl login claude trabalho --sso
+dev-ctl login gh trabalho --web               # Informe o código no navegador.
+dev-ctl login agy pessoal                     # Cole o código ou URL de retorno no terminal.
+
+# Credenciais disponíveis em variáveis de ambiente (entrada padrão).
+printenv OPENAI_API_KEY | dev-ctl login codex pesquisa --with-api-key
+printenv CODEX_ACCESS_TOKEN | dev-ctl login codex pesquisa --with-access-token
+printenv GH_TOKEN | dev-ctl login gh trabalho --with-token
+
+dev-ctl login codex --help
+dev-ctl login claude --help
+dev-ctl login gh --help
+```
+
+Para Claude e Antigravity, abra a URL exibida no navegador da sua máquina e siga a instrução de colar o código no terminal remoto. No Codex, o login por dispositivo pode exigir habilitar a autenticação por código nas configurações de segurança da conta ou organização ChatGPT.
+
+Os comandos de login do host usam containers temporários. Com uma imagem que já tenha os CLIs compatíveis, as novas opções funcionam após atualizar o código do host, sem reconstruir os ambientes. Veja todos os modos e opções no [guia completo](docs/GUIA-COMPLETO-DE-USO.md#autenticação-local-e-remota).
+
 ## Ferramentas adicionais
 
 - [Antigravity CLI (agy): login e atualização](docs/ANTIGRAVITY.md).
