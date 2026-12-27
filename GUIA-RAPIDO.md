@@ -73,6 +73,8 @@ dev-ctl disk                       # Resumo de host, cofre, workspaces e DinD
 dev-ctl disk --deep                # Inclui camada gravável dos containers e Docker do host
 dev-ctl prune --dry-run            # Simula limpeza de cache DinD, <none> e caches uv/pip/npm
 dev-ctl prune trabalho             # Limpa build cache, imagens <none> e caches de pacotes
+dev-ctl autoprune status           # Alertas de disco e timer systemd (--user) a cada 6h
+dev-ctl autoprune mode safe        # Ativa limpeza não destrutiva automática (ou notify / off)
 
 # Parar e voltar depois: dados preservados.
 dev-ctl down all

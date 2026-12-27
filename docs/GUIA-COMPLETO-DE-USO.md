@@ -243,9 +243,16 @@ dev-ctl prune trabalho --reserved-space 5GB
 dev-ctl prune trabalho --stopped-containers --yes
 dev-ctl prune trabalho --all --volumes --yes   # Inclui imagens nomeadas sem uso e volumes
 dev-ctl prune --host                # Limpa imagens órfãs no Docker do host (use --volumes com cuidado)
+
+dev-ctl autoprune status            # Estado do monitoramento periódico (padrão: notify)
+dev-ctl autoprune enable            # Grava e ativa dev-envs-autoprune.timer (--user, a cada 6h)
+dev-ctl autoprune mode safe         # Limpeza automática não destrutiva (notify | safe | off)
+dev-ctl autoprune run               # Executa verificação (ou limpeza em safe) imediatamente
 ```
 
 Por segurança, `dev-ctl prune` **não** remove imagens nomeadas sem uso, containers parados nem volumes sem flags explícitas (`--all`, `--stopped-containers`, `--volumes`) e confirmação, e não apaga `/tmp` de containers em execução para não interromper agentes ativos. Quando quiser zerar a camada gravável de um container específico (como `/tmp` ou pacotes `apt` manuais), use `dev-ctl restart AMBIENTE` após encerrar processos ativos ali.
+
+Além disso, `dev-ctl status` (sem `--json`), `enter` e `up` fazem uma checagem rápida somente leitura no sistema de arquivos (`shutil.disk_usage`) e emitem um aviso no `stderr` quando o espaço livre cai abaixo de `disk_warn_free_gb` (padrão `20` GB) ou o uso atinge `disk_warn_used_percent` (padrão `85`%) — ambos configuráveis em `.dev-envs/settings.json`. O modo `autoprune` (`auto_prune_mode`, padrão `notify`) grava o relatório em `vault/_state/disk.json` (excluído de backups privados) usando o lock `vault/_state/prune.lock`; no modo `safe`, executa somente limpezas não destrutivas (`image prune -f`, `builder prune -af --reserved-space` no DinD, caches `uv`/`npm`, arquivos `agy.*.old` e `extensionsCache`), sem nunca tocar volumes nomeados, containers parados ou workspaces.
 
 ## 9. Atualizar e remover
 

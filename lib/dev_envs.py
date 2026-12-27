@@ -7,6 +7,7 @@ import datetime as dt
 import hashlib
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -28,6 +29,10 @@ ROOT = LIB_DIR.parents[0]
 CLIS = ('claude', 'codex', 'agy', 'gh')
 AUTO_UPDATE_MODES = ('auto', 'notify', 'off')
 DEFAULT_AUTO_UPDATE_MODE = 'auto'
+AUTO_PRUNE_MODES = ('notify', 'safe', 'off')
+DEFAULT_AUTO_PRUNE_MODE = 'notify'
+DEFAULT_DISK_WARN_FREE_GB = 20
+DEFAULT_DISK_WARN_USED_PERCENT = 85
 PROFILE_KEYS = {cli: cli.upper() + '_PROFILE' for cli in CLIS}
 HOST_ALIAS_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
 DEFAULT_DIND_CACHE_LIMIT = '10GB'
@@ -112,6 +117,21 @@ def settings(required=True):
     mode = data.get('auto_update_mode')
     if mode is not None and mode not in AUTO_UPDATE_MODES:
         fail('Modo de auto-update inválido em settings.json: use auto, notify ou off.')
+    prune_mode = data.get('auto_prune_mode')
+    if prune_mode is not None and prune_mode not in AUTO_PRUNE_MODES:
+        fail('Modo de auto-prune inválido em settings.json: use notify, safe ou off.')
+    free_gb = data.get('disk_warn_free_gb')
+    if free_gb is not None and (
+        isinstance(free_gb, bool) or not isinstance(free_gb, (int, float))
+        or not math.isfinite(free_gb) or free_gb <= 0
+    ):
+        fail('Valor inválido para disk_warn_free_gb em settings.json: informe número > 0.')
+    used_pct = data.get('disk_warn_used_percent')
+    if used_pct is not None and (
+        isinstance(used_pct, bool) or not isinstance(used_pct, (int, float))
+        or not math.isfinite(used_pct) or not (1 <= used_pct <= 99)
+    ):
+        fail('Valor inválido para disk_warn_used_percent em settings.json: informe número entre 1 e 99.')
     return data
 
 
@@ -352,7 +372,10 @@ def build(extra=()):
              *extra, ROOT / 'docker'])
 
 
-def up(env):
+def up(env, warn_disk=True):
+    if warn_disk:
+        import disk_guard
+        disk_guard.maybe_warn_low_disk(_self_module())
     docker_ready()
     ensure_dirs()
     try:
@@ -362,10 +385,10 @@ def up(env):
     compose(env, 'up', '-d', '--wait', '--wait-timeout', '180')
 
 
-def ensure_running(env):
+def ensure_running(env, warn_disk=True):
     env_config(env)
     if not running(env):
-        up(env)
+        up(env, warn_disk=warn_disk)
 
 
 def used_ports():
@@ -622,7 +645,10 @@ def setup(args):
     if not common:
         namespace = opts.namespace or 'dev-envs-' + hashlib.sha256(str(ROOT).encode()).hexdigest()[:6]
         common = {'version': 1, 'namespace': name(namespace), 'image': namespace + ':latest',
-                  'auto_update_mode': DEFAULT_AUTO_UPDATE_MODE}
+                  'auto_update_mode': DEFAULT_AUTO_UPDATE_MODE,
+                  'auto_prune_mode': DEFAULT_AUTO_PRUNE_MODE,
+                  'disk_warn_free_gb': DEFAULT_DISK_WARN_FREE_GB,
+                  'disk_warn_used_percent': DEFAULT_DISK_WARN_USED_PERCENT}
         atomic_json(ROOT / '.dev-envs/settings.json', common)
     for entry in entries:
         env = entry['name']
@@ -640,8 +666,8 @@ def setup(args):
     if not opts.no_build:
         build()
     if opts.start:
-        for env in env_names():
-            up(env)
+        for idx, env in enumerate(env_names()):
+            up(env, warn_disk=(idx == 0))
     print('Configuração pronta. Veja ./bin/dev-ctl status e ./bin/dev-ctl help.')
 
 
@@ -753,6 +779,8 @@ def install_commands():
     atomic_json(ROOT / '.dev-envs/settings.json', common)
     import updater
     updater.maybe_setup_systemd_on_install(_self_module())
+    import disk_guard
+    disk_guard.maybe_setup_systemd_on_install(_self_module())
     print('Comandos instalados em ~/.local/bin. Abra outro terminal ou execute: source ~/.bashrc')
 
 
@@ -785,8 +813,8 @@ def switch(env, cli, profile):
     print(f'{env}: {cli} -> {profile}. Novos processos usarão o perfil selecionado.')
 
 
-def exec_container(env, command, interactive=False, workdir=None):
-    ensure_running(env)
+def exec_container(env, command, interactive=False, workdir=None, warn_disk=True):
+    ensure_running(env, warn_disk=warn_disk)
     args = ['docker', 'exec']
     if interactive:
         args += ['-it']
@@ -1050,7 +1078,7 @@ def archive(output, public=False):
                             continue
                         if rel.parts[:2] in (('vault', '_local'), ('vault', '_history'), ('vault', 'shared')):
                             continue
-                        if rel.as_posix() == 'vault/_state/updates.json':
+                        if rel.as_posix() in ('vault/_state/updates.json', 'vault/_state/disk.json', 'vault/_state/prune.lock'):
                             continue
                         if path.name == 'compose.generated.json' or any(p in ('cache', '.tmp', 'tmp') for p in rel.parts):
                             continue
@@ -1433,6 +1461,8 @@ def status(as_json=False):
             print('  ' + ' | '.join(f'{c}:{p}' for c, p in entry['profiles'].items()))
         if not data['environments']:
             print('Nenhum ambiente configurado. Execute ./setup.sh.')
+        import disk_guard
+        disk_guard.maybe_warn_low_disk(_self_module())
 
 
 def main(argv=None):
@@ -1467,6 +1497,7 @@ def main(argv=None):
   status [--json]                     Descoberta sem alterar arquivos
   disk [AMBIENTE|all] [--json] [--deep]  Inspecionar uso de disco
   prune [AMBIENTE|all] [opções]       Limpar cache DinD, órfãos e caches de pacotes
+  autoprune [status|enable|disable|mode <notify|safe|off>|run] [--json]
   profile add CLI PERFIL              Criar perfil (claude|codex|agy|gh)
   profile list                       Listar perfis
   switch AMBIENTE CLI PERFIL          Seleção persistente
@@ -1520,11 +1551,11 @@ def main(argv=None):
     if action in ('up', 'down', 'restart'):
         target = args[0] if args else 'all'
         targets = env_names() if target == 'all' else [name(target)]
-        for env in targets:
+        for idx, env in enumerate(targets):
             env_config(env)
-            if action == 'up': up(env)
+            if action == 'up': up(env, warn_disk=(idx == 0))
             elif action == 'down': compose(env, 'down')
-            else: compose(env, 'down'); up(env)
+            else: compose(env, 'down'); up(env, warn_disk=(idx == 0))
         return
     if action == 'profile':
         if not args or args[0] in ('list', 'ls'):
@@ -1572,6 +1603,10 @@ def main(argv=None):
         import updater
         updater.cmd_autoupdate(args, _self_module())
         return
+    if action == 'autoprune':
+        import disk_guard
+        disk_guard.cmd_autoprune(args, _self_module())
+        return
     if action == 'pkg':
         explicit_env = args.pop(0) if args and args[0] in env_names() else None
         if explicit_env is None and args and args[0] in ('local', 'node', 'python'):
@@ -1610,7 +1645,11 @@ def main(argv=None):
     if action == 'run' and args:
         return exec_container(env, args)
     if action == 'enter':
-        return exec_container(env, ['bash'], interactive=True, workdir=resolve_path(env, args[0] if args else None))
+        import disk_guard
+        disk_guard.maybe_warn_low_disk(_self_module())
+        return exec_container(env, ['bash'], interactive=True,
+                              workdir=resolve_path(env, args[0] if args else None),
+                              warn_disk=False)
     if action == 'code':
         ensure_running(env)
         target = resolve_path(env, args[0] if args else None)
