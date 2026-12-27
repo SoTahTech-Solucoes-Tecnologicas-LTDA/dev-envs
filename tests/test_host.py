@@ -498,6 +498,267 @@ class HostTests(unittest.TestCase):
         self.assertEqual(report['environments'][0]['dind']['dangling_images'], 1)
         self.assertGreaterEqual(report['environments'][0]['workspace_bytes'], 4096)
 
+    def test_dir_size_uses_du_and_falls_back_on_error_or_missing(self):
+        target = self.root / 'vault/dir-size-sample'
+        target.mkdir(parents=True)
+        main_file = target / 'data.bin'
+        main_file.write_bytes(b'x' * 8192)
+        os.link(main_file, target / 'hardlink.bin')
+
+        external = Path(self.temp.name) / 'external-large.bin'
+        external.write_bytes(b'y' * 65536)
+        (target / 'sym-file').symlink_to(external)
+        (target / 'broken-sym').symlink_to(target / 'does-not-exist')
+        sym_dir = self.root / 'vault/sym-dir'
+        sym_dir.symlink_to(target)
+
+        self.assertEqual(app.dir_size(self.root / 'vault/missing'), 0)
+        self.assertEqual(app.dir_size(sym_dir), 0)
+        self.assertEqual(app.dir_size(target / 'broken-sym'), 0)
+
+        real_run = subprocess.run
+        recorded = []
+
+        def spy_run(cmd, *args, **kwargs):
+            recorded.append(list(cmd))
+            return real_run(cmd, *args, **kwargs)
+
+        with patch.object(app.sys, 'platform', 'linux'), \
+             patch.object(app.subprocess, 'run', side_effect=spy_run):
+            du_bytes = app.dir_size(target)
+        self.assertTrue(any(len(c) >= 5 and c[1:4] == ['-B1', '-s', '--'] and c[4] == str(target) for c in recorded))
+        self.assertGreaterEqual(du_bytes, 8192)
+        self.assertLess(du_bytes, 65536)
+
+        with patch.object(app.sys, 'platform', 'linux'), \
+             patch.object(app.shutil, 'which', return_value='/usr/bin/du'), \
+             patch.object(app.subprocess, 'run',
+                          return_value=subprocess.CompletedProcess(['du'], 1, '', 'Permission denied')):
+            fallback_rc = app.dir_size(target)
+        self.assertEqual(fallback_rc, 8192)
+
+        with patch.object(app.sys, 'platform', 'linux'), \
+             patch.object(app.shutil, 'which', return_value=None):
+            fallback_none = app.dir_size(target)
+        self.assertEqual(fallback_none, 8192)
+
+        with patch.object(app.sys, 'platform', 'linux'), \
+             patch.object(app.shutil, 'which', return_value='/usr/bin/du'), \
+             patch.object(app.subprocess, 'run', side_effect=OSError('du failed')):
+            fallback_err = app.dir_size(target)
+        self.assertEqual(fallback_err, 8192)
+
+    def test_dind_and_host_docker_dangling_volume_classification(self):
+        self.new('pessoal')
+        anon_a = 'a' * 64
+        anon_b = '0123456789abcdef' * 4
+        anon_c = 'f' * 64
+        host_vols = '\n'.join([anon_a, anon_b, 'named-vol', 'b' * 63, 'A' * 64])
+        dind_vols = '\n'.join([anon_c, 'pgdata', 'build-cache'])
+
+        def fake_capture(cmd):
+            if cmd[:4] == ['docker', 'volume', 'ls', '-q']:
+                return 0, host_vols, ''
+            if cmd[:2] == ['docker', 'exec'] and 'volume' in cmd:
+                return 0, dind_vols, ''
+            if cmd[:2] == ['docker', 'exec'] and 'system' in cmd:
+                return 0, '', ''
+            return 0, '', ''
+
+        with patch.object(app, 'capture_optional', side_effect=fake_capture):
+            host_rep = app.host_docker_report(deep=False)
+        self.assertIs(type(host_rep['dangling_volumes']), int)
+        self.assertEqual(host_rep['dangling_volumes'], 5)
+        self.assertEqual(host_rep['anonymous_dangling_volumes'], 2)
+        self.assertEqual(host_rep['named_dangling_volumes'], 3)
+
+        with patch.object(app, 'capture_optional', return_value=(1, '', 'daemon down')):
+            host_down = app.host_docker_report(deep=False)
+        self.assertIsNone(host_down['dangling_volumes'])
+        self.assertIsNone(host_down['anonymous_dangling_volumes'])
+        self.assertIsNone(host_down['named_dangling_volumes'])
+
+        with patch.object(app, 'container_is_running', return_value=True), \
+             patch.object(app, 'capture_optional', side_effect=fake_capture):
+            dind_rep = app.dind_disk_report('pessoal')
+        self.assertEqual(dind_rep['dangling_volumes'], 3)
+        self.assertEqual(dind_rep['anonymous_dangling_volumes'], 1)
+        self.assertEqual(dind_rep['named_dangling_volumes'], 2)
+
+        with patch.object(app, 'container_is_running', return_value=False):
+            dind_off = app.dind_disk_report('pessoal')
+        self.assertFalse(dind_off['running'])
+        self.assertEqual(dind_off['dangling_volumes'], 0)
+        self.assertEqual(dind_off['anonymous_dangling_volumes'], 0)
+        self.assertEqual(dind_off['named_dangling_volumes'], 0)
+
+        human_buf = io.StringIO()
+        with patch.object(app, 'container_is_running', return_value=True), \
+             patch.object(app, 'capture_optional', side_effect=fake_capture), \
+             contextlib.redirect_stdout(human_buf):
+            app.main(['disk', 'pessoal'])
+        human_text = human_buf.getvalue()
+        self.assertIn('Docker do host: 5 volume(s) sem vínculo (2 anônimo(s), 3 nomeado(s))', human_text)
+        self.assertIn('Aviso DinD: 3 volume(s) sem vínculo (1 anônimo(s), 2 nomeado(s)).', human_text)
+
+    def test_disk_deep_reports_container_tops_and_vault_breakdowns_without_side_effects(self):
+        self.new('pessoal')
+        vault_root = self.root / 'vault'
+        (vault_root / 'shared/cache/uv').mkdir(parents=True, exist_ok=True)
+        (vault_root / 'shared/cache/uv/wheel.whl').write_bytes(b'u' * 8192)
+        (vault_root / 'shared/cache/npm/pkg.tgz').write_bytes(b'n' * 4096)
+        (vault_root / 'shared/cache/ms-playwright').mkdir(parents=True, exist_ok=True)
+        (vault_root / 'shared/cache/ms-playwright/browser.bin').write_bytes(b'p' * 16384)
+        ext_cache = Path(self.temp.name) / 'ext-cache'
+        ext_cache.mkdir()
+        (ext_cache / 'big.bin').write_bytes(b'e' * 65536)
+        (vault_root / 'shared/cache/symlink-cache').symlink_to(ext_cache)
+
+        (vault_root / 'shared/vscode-extensions').mkdir(parents=True, exist_ok=True)
+        (vault_root / 'shared/vscode-extensions/ext.vsix').write_bytes(b'x' * 65536)
+        vsc_dir = vault_root / '_local/pessoal/vscode-server/bin'
+        vsc_dir.mkdir(parents=True, exist_ok=True)
+        (vsc_dir / 'server').write_bytes(b'v' * 12288)
+        (vault_root / '_local/pessoal/vscode-server/extensions').symlink_to(
+            vault_root / 'shared/vscode-extensions')
+
+        (vault_root / 'claude/pessoal/projects').mkdir(parents=True, exist_ok=True)
+        (vault_root / 'claude/pessoal/projects/session.jsonl').write_bytes(b'c' * 8192)
+        (vault_root / 'codex/pessoal/packages').mkdir(parents=True, exist_ok=True)
+        (vault_root / 'codex/pessoal/packages/tool.bin').write_bytes(b'd' * 8192)
+
+        before = {str(p): p.stat().st_mtime_ns for p in self.root.rglob('*')}
+        df_json = json.dumps({
+            'Type': 'Images', 'TotalCount': '1', 'Active': '1', 'Size': '1.0GB', 'Reclaimable': '0B',
+        })
+        anon_vol = '0123456789abcdef' * 4
+        top_tmp_out = '\n'.join([
+            '1024\t/tmp',
+            '500\t/tmp/pip-build',
+            '400\t/tmp/archive.tar',
+            '300\t/tmp/.hidden-dir',
+            '200\t/tmp/with spaces',
+            '100\t/tmp/fifth',
+            '50\t/tmp/sixth',
+            '0\t/tmp/symlink-zero',
+        ])
+        top_cache_out = '\n'.join([
+            '1500\t/home/vscode/.cache',
+            '800\t/home/vscode/.cache/ms-playwright',
+            '300\t/home/vscode/.npm',
+            '100\t/home/vscode/.cache/pip',
+            '50\t/home/vscode/.pnpm-store',
+            '20\t/home/vscode/.cache/uv',
+            '10\t/home/vscode/.cache/extra',
+        ])
+
+        def fake_capture(cmd):
+            if cmd[:4] == ['docker', 'volume', 'ls', '-q']:
+                return 0, anon_vol, ''
+            if cmd[:2] == ['docker', 'exec'] and 'volume' in cmd:
+                return 0, f'{anon_vol}\nnamed_dind', ''
+            if 'system' in cmd and 'df' in cmd:
+                return 0, df_json, ''
+            if cmd[:2] == ['docker', 'ps']:
+                return 0, '256MB (virtual 2.4GB)', ''
+            if cmd[:2] == ['docker', 'exec'] and 'du -skx /tmp "$HOME"' in cmd[-1]:
+                return 0, '1024\t/tmp\n2048\t/home/vscode', ''
+            if cmd[:2] == ['docker', 'exec'] and '/tmp' in cmd[-1]:
+                return 0, top_tmp_out, ''
+            if cmd[:2] == ['docker', 'exec'] and '.cache' in cmd[-1]:
+                return 0, top_cache_out, ''
+            return 0, '', ''
+
+        json_buf = io.StringIO()
+        human_buf = io.StringIO()
+        with patch.object(app, 'container_is_running', return_value=True), \
+             patch.object(app, 'capture_optional', side_effect=fake_capture):
+            with contextlib.redirect_stdout(json_buf):
+                app.main(['disk', 'pessoal', '--deep', '--json'])
+            with contextlib.redirect_stdout(human_buf):
+                app.main(['disk', 'pessoal', '--deep'])
+
+        after = {str(p): p.stat().st_mtime_ns for p in self.root.rglob('*')}
+        self.assertEqual(before, after)
+
+        report = json.loads(json_buf.getvalue())
+        vault = report['vault']
+        self.assertGreaterEqual(vault['shared_cache_breakdown']['uv'], 8192)
+        self.assertGreaterEqual(vault['shared_cache_breakdown']['npm'], 4096)
+        self.assertGreaterEqual(vault['shared_cache_breakdown']['ms-playwright'], 16384)
+        self.assertNotIn('symlink-cache', vault['shared_cache_breakdown'])
+        self.assertGreaterEqual(vault['vscode_server_bytes']['pessoal'], 12288)
+        self.assertLess(vault['vscode_server_bytes']['pessoal'], 65536)
+        self.assertGreaterEqual(vault['claude_projects_bytes']['pessoal'], 8192)
+        self.assertGreaterEqual(vault['codex_packages_bytes']['pessoal'], 8192)
+
+        clayers = report['environments'][0]['container_layers']
+        self.assertEqual(clayers['docker_size'], '256MB (virtual 2.4GB)')
+        self.assertEqual(clayers['paths_bytes'], {'/tmp': 1024 * 1024, '/home/vscode': 2048 * 1024})
+        self.assertEqual(len(clayers['top_tmp']), 5)
+        self.assertEqual(clayers['top_tmp'][0], {'path': '/tmp/pip-build', 'bytes': 500 * 1024})
+        self.assertEqual(clayers['top_tmp'][3], {'path': '/tmp/with spaces', 'bytes': 200 * 1024})
+        self.assertTrue(all(item['path'] not in ('/tmp', '/tmp/sixth', '/tmp/symlink-zero') for item in clayers['top_tmp']))
+        self.assertEqual(len(clayers['top_cache']), 5)
+        self.assertEqual(clayers['top_cache'][0], {'path': '/home/vscode/.cache/ms-playwright', 'bytes': 800 * 1024})
+        self.assertTrue(all(item['path'] not in ('/home/vscode/.cache', '/home/vscode/.cache/extra') for item in clayers['top_cache']))
+
+        human_out = human_buf.getvalue()
+        self.assertIn('Shared cache:', human_out)
+        self.assertIn('ms-playwright:', human_out)
+        self.assertIn('VS Code Server (_local):', human_out)
+        self.assertIn('Claude projects:', human_out)
+        self.assertIn('Codex packages:', human_out)
+        self.assertIn('Aviso DinD: 2 volume(s) sem vínculo (1 anônimo(s), 1 nomeado(s)).', human_out)
+        self.assertIn('Top /tmp: /tmp/pip-build:', human_out)
+        self.assertIn('Top caches HOME: /home/vscode/.cache/ms-playwright:', human_out)
+
+    def test_container_deep_report_shell_queries_exclude_symlinks(self):
+        self.new('pessoal')
+        fake_root = Path(self.temp.name) / 'container-fs'
+        fake_tmp = fake_root / 'tmp'
+        fake_home = fake_root / 'home'
+        fake_tmp.mkdir(parents=True)
+        (fake_home / '.cache/pip').mkdir(parents=True)
+        (fake_home / '.cache/pip/wheel.whl').write_bytes(b'w' * 16384)
+        (fake_home / '.pnpm-store').mkdir(parents=True)
+        (fake_home / '.pnpm-store/pkg.tgz').write_bytes(b'p' * 32768)
+        ext_dir = fake_root / 'vault-npm'
+        ext_dir.mkdir(parents=True)
+        (ext_dir / 'huge.tgz').write_bytes(b'h' * 131072)
+        (fake_home / '.npm').symlink_to(ext_dir)
+        (fake_tmp / 'big.bin').write_bytes(b't' * 24576)
+        (fake_tmp / '.dot').write_bytes(b'd' * 12288)
+        (fake_tmp / 'sym').symlink_to(ext_dir)
+
+        def local_sh(cmd):
+            if cmd[:2] == ['docker', 'ps']:
+                return 0, '12MB', ''
+            if cmd[:2] == ['docker', 'exec']:
+                script = cmd[-1].replace('/tmp', str(fake_tmp))
+                res = subprocess.run(
+                    ['sh', '-c', script],
+                    env={'HOME': str(fake_home), 'PATH': os.environ.get('PATH', '/usr/bin:/bin')},
+                    capture_output=True, text=True,
+                )
+                return res.returncode, res.stdout.strip(), res.stderr.strip()
+            return 0, '', ''
+
+        with patch.object(app, 'container_is_running', return_value=True), \
+             patch.object(app, 'capture_optional', side_effect=local_sh):
+            deep = app.container_deep_report('pessoal')
+        self.assertEqual(deep['docker_size'], '12MB')
+        tmp_paths = [item['path'] for item in deep['top_tmp']]
+        self.assertIn(str(fake_tmp / 'big.bin'), tmp_paths)
+        self.assertIn(str(fake_tmp / '.dot'), tmp_paths)
+        self.assertNotIn(str(fake_tmp), tmp_paths)
+        self.assertNotIn(str(fake_tmp / 'sym'), tmp_paths)
+        cache_paths = [item['path'] for item in deep['top_cache']]
+        self.assertIn(str(fake_home / '.pnpm-store'), cache_paths)
+        self.assertIn(str(fake_home / '.cache/pip'), cache_paths)
+        self.assertNotIn(str(fake_home / '.npm'), cache_paths)
+        self.assertNotIn(str(fake_home / '.cache'), cache_paths)
+
     def test_prune_defaults_dry_run_and_confirmation(self):
         self.new('pessoal')
         buf = io.StringIO()
