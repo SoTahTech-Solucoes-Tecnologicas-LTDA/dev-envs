@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+exec python3 - "$@" <<'PYEOF'
+import argparse
+import fnmatch
+import math
+import os
+import shutil
+import stat
+import sys
+import time
+
+PROTECTED_PATTERNS = (
+    '.X11-unix',
+    '.ICE-unix',
+    '.Test-unix',
+    '.font-unix',
+    '.XIM-unix',
+    'lost+found',
+    'dbus-*',
+    'ssh-*',
+    'tmux-*',
+    'pulse-*',
+    'vscode-ipc-*',
+    'vscode-git-*',
+    'vscode-ssh-auth-*',
+)
+
+
+def parse_max_age_hours(raw):
+    text = str(raw).strip().lower()
+    if text in ('0', '0h', 'off', 'false', 'disabled', 'none'):
+        return None
+    if text.endswith('h'):
+        text = text[:-1].strip()
+    try:
+        hours = float(text)
+    except ValueError:
+        raise ValueError(f'Idade máxima inválida: {raw!r} (use horas como 48 ou 48h, ou 0/off).')
+    if not math.isfinite(hours) or hours < 0:
+        raise ValueError(f'Idade máxima inválida: {raw!r} (use valor >= 0 ou off).')
+    if hours == 0:
+        return None
+    return hours
+
+
+def is_protected_name(entry_name):
+    return any(fnmatch.fnmatchcase(entry_name, pat) for pat in PROTECTED_PATTERNS)
+
+
+def root_prefixes(root):
+    prefixes = []
+    for candidate in (os.path.abspath(root), os.path.realpath(root)):
+        norm = os.path.normpath(candidate)
+        if norm != '/' and norm not in prefixes:
+            prefixes.append(norm)
+    return prefixes
+
+
+def extract_top_entry(raw_target, prefixes):
+    if not raw_target or not raw_target.startswith('/'):
+        return None
+    if raw_target.endswith(' (deleted)'):
+        raw_target = raw_target[:-len(' (deleted)')]
+    norm_target = os.path.normpath(raw_target)
+    for prefix in prefixes:
+        if norm_target == prefix:
+            continue
+        if norm_target.startswith(prefix + '/'):
+            rel = norm_target[len(prefix) + 1:]
+            top_name = rel.split('/', 1)[0]
+            if top_name and top_name not in ('.', '..'):
+                return top_name
+    return None
+
+
+def active_tmp_entries(proc_root, prefixes):
+    """Return top-level entry names under root referenced via /proc/*/cwd, /proc/*/fd/*, or /proc/net/unix."""
+    active = set()
+    if not os.path.isdir(proc_root):
+        return active
+    try:
+        with os.scandir(proc_root) as proc_it:
+            for pid_entry in proc_it:
+                if not pid_entry.name.isdigit():
+                    continue
+                try:
+                    cwd_target = os.readlink(os.path.join(pid_entry.path, 'cwd'))
+                    top = extract_top_entry(cwd_target, prefixes)
+                    if top:
+                        active.add(top)
+                except OSError:
+                    pass
+                fd_dir = os.path.join(pid_entry.path, 'fd')
+                try:
+                    with os.scandir(fd_dir) as fd_it:
+                        for fd_entry in fd_it:
+                            try:
+                                fd_target = os.readlink(fd_entry.path)
+                                top = extract_top_entry(fd_target, prefixes)
+                                if top:
+                                    active.add(top)
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+    unix_table = os.path.join(proc_root, 'net', 'unix')
+    try:
+        with open(unix_table, 'r', encoding='utf-8', errors='replace') as fh:
+            next(fh, None)
+            for line in fh:
+                parts = line.strip().split(None, 7)
+                if len(parts) == 8 and parts[7].startswith('/'):
+                    top = extract_top_entry(parts[7], prefixes)
+                    if top:
+                        active.add(top)
+    except OSError:
+        pass
+    return active
+
+
+def entry_newest_mtime(entry, cutoff):
+    """Return newest st_mtime under entry without following symlinks, or None if unreadable."""
+    try:
+        st = entry.stat(follow_symlinks=False)
+    except OSError:
+        return None
+    newest = st.st_mtime
+    if not stat.S_ISDIR(st.st_mode) or newest >= cutoff:
+        return newest
+    stack = [entry.path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for child in it:
+                    try:
+                        cst = child.stat(follow_symlinks=False)
+                    except OSError:
+                        return None
+                    if cst.st_mtime > newest:
+                        newest = cst.st_mtime
+                        if newest >= cutoff:
+                            return newest
+                    if child.is_dir(follow_symlinks=False):
+                        stack.append(child.path)
+        except OSError:
+            return None
+    return newest
+
+
+def _make_tree_writable(root_dir, euid):
+    stack = [root_dir]
+    while stack:
+        current = stack.pop()
+        try:
+            st = os.lstat(current)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            continue
+        if euid == 0 or st.st_uid == euid:
+            try:
+                os.chmod(current, stat.S_IMODE(st.st_mode) | 0o700)
+            except OSError:
+                continue
+        try:
+            with os.scandir(current) as it:
+                for child in it:
+                    if not child.is_symlink() and child.is_dir(follow_symlinks=False):
+                        stack.append(child.path)
+        except OSError:
+            continue
+
+
+def safe_rmtree(path, euid):
+    try:
+        shutil.rmtree(path)
+    except PermissionError:
+        _make_tree_writable(path, euid)
+        shutil.rmtree(path)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog='dev-tmp-clean',
+        description='Remove arquivos e pastas inativos e antigos em /tmp sem seguir symlinks.',
+    )
+    parser.add_argument('--root', default=os.environ.get('DEV_TMP_ROOT', '/tmp'),
+                        help='Diretório temporário a limpar (padrão: /tmp)')
+    parser.add_argument('--proc-root', default=os.environ.get('DEV_TMP_PROC_ROOT', '/proc'),
+                        help='Raiz procfs para detectar descritores/cwds abertos (padrão: /proc)')
+    parser.add_argument('--max-age-hours', default='48',
+                        help='Idade mínima em horas desde o último mtime (0 ou off desativa; padrão: 48)')
+    parser.add_argument('--dry-run', action='store_true', help='Exibir remoções sem alterar arquivos')
+    parser.add_argument('-q', '--quiet', action='store_true', help='Suprimir saída informativa')
+    opts = parser.parse_args(argv)
+
+    try:
+        max_hours = parse_max_age_hours(opts.max_age_hours)
+    except ValueError as exc:
+        print(f'Erro: {exc}', file=sys.stderr)
+        return 2
+
+    if max_hours is None:
+        return 0
+
+    root = opts.root
+    if not os.path.isdir(root):
+        return 0
+
+    prefixes = root_prefixes(root)
+    if not prefixes:
+        return 0
+
+    active = active_tmp_entries(opts.proc_root, prefixes)
+    cutoff = time.time() - (max_hours * 3600.0)
+    euid = os.geteuid()
+    removed = 0
+
+    try:
+        with os.scandir(root) as entries:
+            candidates = sorted(entries, key=lambda e: e.name)
+    except OSError as exc:
+        print(f'Erro ao listar {root}: {exc}', file=sys.stderr)
+        return 1
+
+    for entry in candidates:
+        if entry.is_symlink() or is_protected_name(entry.name) or entry.name in active:
+            continue
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if euid != 0 and st.st_uid != euid:
+            continue
+        newest = entry_newest_mtime(entry, cutoff)
+        if newest is None or newest >= cutoff:
+            continue
+        if opts.dry_run:
+            if not opts.quiet:
+                print(f'[dry-run] removeria: {entry.path}')
+            removed += 1
+            continue
+        try:
+            if stat.S_ISDIR(st.st_mode):
+                safe_rmtree(entry.path, euid)
+            else:
+                os.unlink(entry.path)
+            if not opts.quiet:
+                print(f'removido: {entry.path}')
+            removed += 1
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            print(f'Aviso: falha ao remover {entry.path}: {exc}', file=sys.stderr)
+
+    if opts.dry_run and not opts.quiet and removed == 0:
+        print(f'[dry-run] nenhuma entrada antiga e inativa encontrada em {root}.')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+PYEOF

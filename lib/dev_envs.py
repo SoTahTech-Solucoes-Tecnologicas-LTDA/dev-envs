@@ -242,6 +242,7 @@ def ensure_dirs():
     for directory in ('vault/shared/bin', 'vault/shared/pnpm', 'vault/shared/skills',
                       'vault/shared/cache/uv', 'vault/shared/cache/pip',
                       'vault/shared/cache/npm', 'vault/shared/cache/pnpm',
+                      'vault/shared/cache/ms-playwright',
                       'vault/_state', 'vault/_local', 'vault/_history',
                       'workspaces/_transfer', 'backups'):
         (ROOT / directory).mkdir(parents=True, exist_ok=True)
@@ -1321,6 +1322,34 @@ def disk(args):
         print('\nDica: use --deep para inspecionar a camada gravável (/tmp e home) dos containers e o Docker do host.')
 
 
+def normalize_tmp_age(value, label='Idade máxima de /tmp'):
+    """Validate and normalize a /tmp retention age in hours (e.g., 48, 48h, 0, off)."""
+    if not isinstance(value, str):
+        fail(f'{label} inválida: informe horas como 48 ou 48h (ou 0/off para desativar).')
+    text = value.strip().lower()
+    if text in ('0', '0h', 'off', 'false', 'disabled'):
+        return 'off' if text in ('off', 'false', 'disabled') else '0'
+    match = re.fullmatch(r'(\d+(?:\.\d+)?)h?', text)
+    if not match or float(match.group(1)) <= 0:
+        fail(f'{label} inválida: informe horas positivas como 48 ou 48h (ou 0/off para desativar).')
+    return match.group(1)
+
+
+def prune_legacy_agy_files(dry_run):
+    """Remove legacy vault/shared/bin/agy.*.old backup files on the host."""
+    bin_dir = ROOT / 'vault/shared/bin'
+    if not bin_dir.is_dir():
+        return
+    for old_file in sorted(bin_dir.glob('agy.*.old')):
+        if old_file.is_symlink() or not old_file.is_file():
+            continue
+        if dry_run:
+            print(f'[dry-run] remover legado agy: {old_file}')
+        else:
+            print(f'-> remover legado agy: {old_file}')
+            old_file.unlink(missing_ok=True)
+
+
 def run_prune_step(label, cmd, dry_run):
     """Execute or preview a single cleanup command."""
     if dry_run:
@@ -1331,12 +1360,15 @@ def run_prune_step(label, cmd, dry_run):
 
 
 def prune(args):
-    """Clean build caches, dangling resources and package caches safely without restarting environments."""
+    """Clean build caches, dangling resources, package caches and /tmp safely without restarting environments."""
     parser = argparse.ArgumentParser(prog='dev-ctl prune',
-                                     description='Limpa build cache DinD, imagens órfãs e caches de pacotes sem reiniciar ambientes')
+                                     description='Limpa build cache DinD, imagens órfãs, caches de pacotes e /tmp sem reiniciar ambientes')
     parser.add_argument('target', nargs='?', default='all', help='Ambiente ou all')
     parser.add_argument('--dind', action='store_true', help='Limpar build cache e imagens órfãs no DinD')
-    parser.add_argument('--caches', action='store_true', help='Limpar caches de uv, pip e npm nos containers ativos')
+    parser.add_argument('--caches', action='store_true', help='Limpar caches de uv, pip, npm e pnpm nos containers ativos e legado agy no host')
+    parser.add_argument('--tmp', action='store_true', help='Limpar arquivos antigos e inativos em /tmp nos containers ativos')
+    parser.add_argument('--tmp-max-age', default='48',
+                        help='Idade mínima em horas para remoção em /tmp (ex.: 48 ou 48h; padrão: 48)')
     parser.add_argument('--host', action='store_true', help='Limpar imagens órfãs no Docker do host')
     parser.add_argument('--all', action='store_true', dest='include_all',
                         help='Remover também imagens nomeadas sem uso e containers parados no DinD (requer confirmação)')
@@ -1352,12 +1384,15 @@ def prune(args):
     settings()
     if opts.reserved_space is not None:
         opts.reserved_space = normalize_size(opts.reserved_space, 'Espaço reservado', allow_zero=True)
-    if not (opts.dind or opts.caches or opts.host):
+    tmp_age = normalize_tmp_age(opts.tmp_max_age)
+    if not (opts.dind or opts.caches or opts.host or opts.tmp):
         opts.dind = True
         opts.caches = True
-    elif opts.target != 'all' and not (opts.dind or opts.caches):
+        opts.tmp = True
+    elif opts.target != 'all' and not (opts.dind or opts.caches or opts.tmp):
         opts.dind = True
         opts.caches = True
+        opts.tmp = True
     targets = env_names() if opts.target == 'all' else [name(opts.target)]
     for env in targets:
         env_config(env)
@@ -1375,9 +1410,11 @@ def prune(args):
         if input('Confirmar limpeza? [s/N] ').strip().lower() != 's':
             print('Cancelado.')
             return
-    if not opts.dry_run and (opts.dind or opts.caches or opts.host):
+    if not opts.dry_run and (opts.dind or opts.caches or opts.host or opts.tmp):
         docker_ready()
     if not targets and not opts.host:
+        if opts.caches:
+            prune_legacy_agy_files(opts.dry_run)
         print('Nenhum ambiente configurado.')
         return
     for env in targets:
@@ -1406,10 +1443,22 @@ def prune(args):
                 script = (
                     f'command -v uv >/dev/null 2>&1 && {uv_cmd} || true; '
                     'command -v python3 >/dev/null 2>&1 && python3 -m pip cache purge || true; '
-                    'command -v npm >/dev/null 2>&1 && npm cache clean --force || true'
+                    'command -v npm >/dev/null 2>&1 && npm cache clean --force || true; '
+                    'command -v pnpm >/dev/null 2>&1 && pnpm store prune --store-dir /vault/shared/cache/pnpm || true; '
+                    'if [ -e "$HOME/.npm/_cacache" ] && [ ! -L "$HOME/.npm/_cacache" ]; then rm -rf "$HOME/.npm/_cacache"; fi; '
+                    'if [ -e "$HOME/.pnpm-store" ] && [ ! -L "$HOME/.pnpm-store" ]; then rm -rf "$HOME/.pnpm-store"; fi'
                 )
-                run_prune_step(f'{env} caches de pacotes (uv/pip/npm)',
+                run_prune_step(f'{env} caches de pacotes (uv/pip/npm/pnpm)',
                                ['docker', 'exec', cname, 'bash', '-lc', script], opts.dry_run)
+        if opts.tmp:
+            if not opts.dry_run and not container_is_running(cname):
+                print(f'{env}: container parado; ignorando limpeza de /tmp.')
+            else:
+                run_prune_step(f'{env} limpeza de /tmp',
+                               ['docker', 'exec', cname, 'dev-tmp-clean', '--max-age-hours', tmp_age],
+                               opts.dry_run)
+    if opts.caches:
+        prune_legacy_agy_files(opts.dry_run)
     if opts.host:
         img_flags = ['-af'] if opts.include_all else ['-f']
         run_prune_step('host Docker imagens', ['docker', 'image', 'prune', *img_flags], opts.dry_run)
@@ -1466,7 +1515,7 @@ def main(argv=None):
   mounts [AMBIENTE]                    Listar montagens
   status [--json]                     Descoberta sem alterar arquivos
   disk [AMBIENTE|all] [--json] [--deep]  Inspecionar uso de disco
-  prune [AMBIENTE|all] [opções]       Limpar cache DinD, órfãos e caches de pacotes
+  prune [AMBIENTE|all] [opções]       Limpar cache DinD, órfãos, caches e /tmp
   profile add CLI PERFIL              Criar perfil (claude|codex|agy|gh)
   profile list                       Listar perfis
   switch AMBIENTE CLI PERFIL          Seleção persistente

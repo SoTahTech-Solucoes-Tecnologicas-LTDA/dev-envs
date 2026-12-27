@@ -541,6 +541,82 @@ class HostTests(unittest.TestCase):
         self.assertNotIn('pessoal DinD', host_only.getvalue())
         self.assertIn('host Docker imagens', host_only.getvalue())
 
+    def test_ensure_dirs_includes_pnpm_and_playwright_without_heavy_subdirs(self):
+        self.new('pessoal')
+        app.ensure_dirs()
+        for sub in ('uv', 'pip', 'npm', 'pnpm', 'ms-playwright'):
+            self.assertTrue((self.root / 'vault/shared/cache' / sub).is_dir(), sub)
+        self.assertFalse((self.root / 'vault/shared/cache/mise').exists())
+        self.assertFalse((self.root / 'vault/shared/cache/go').exists())
+
+    def test_prune_tmp_flag_dry_run_execution_and_validation(self):
+        self.new('pessoal')
+        buf = io.StringIO()
+        with patch.object(app, 'execute') as run, contextlib.redirect_stdout(buf):
+            app.main(['prune', '--tmp', '--dry-run'])
+        run.assert_not_called()
+        preview = buf.getvalue()
+        self.assertIn('dev-tmp-clean --max-age-hours 48', preview)
+        self.assertNotIn('image prune', preview)
+        self.assertNotIn('uv cache', preview)
+
+        calls = []
+        with patch.object(app, 'docker_ready'), \
+             patch.object(app, 'container_is_running', return_value=True), \
+             patch.object(app, 'execute', side_effect=lambda cmd, **kw: calls.append(list(map(str, cmd)))):
+            app.main(['prune', 'pessoal', '--tmp', '--tmp-max-age', '24h'])
+        self.assertEqual(calls, [['docker', 'exec', 'unit-test-pessoal', 'dev-tmp-clean', '--max-age-hours', '24']])
+
+        with patch.object(app, 'docker_ready'), \
+             patch.object(app, 'container_is_running', return_value=False), \
+             patch.object(app, 'execute') as run:
+            app.main(['prune', 'pessoal', '--tmp'])
+        run.assert_not_called()
+
+        for bad in ('-5', 'abc', '10d', ''):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                app.main(['prune', 'pessoal', '--tmp', '--tmp-max-age', bad])
+
+    def test_prune_caches_cleans_pnpm_legacy_dirs_and_agy_old(self):
+        self.new('pessoal')
+        bin_dir = self.root / 'vault/shared/bin'
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        agy_bin = bin_dir / 'agy'
+        agy_bin.write_text('#!/bin/sh\n')
+        agy_old_1 = bin_dir / 'agy.1234.old'
+        agy_old_1.write_text('old1')
+        agy_old_2 = bin_dir / 'agy.5678.old'
+        agy_old_2.write_text('old2')
+        agy_link_old = bin_dir / 'agy.9999.old'
+        agy_link_old.symlink_to(agy_bin)
+
+        buf = io.StringIO()
+        with patch.object(app, 'execute') as run, contextlib.redirect_stdout(buf):
+            app.main(['prune', 'pessoal', '--caches', '--dry-run'])
+        run.assert_not_called()
+        preview = buf.getvalue()
+        self.assertIn('pnpm store prune --store-dir /vault/shared/cache/pnpm', preview)
+        self.assertIn('$HOME/.npm/_cacache', preview)
+        self.assertIn('$HOME/.pnpm-store', preview)
+        self.assertIn('agy.1234.old', preview)
+        self.assertTrue(agy_old_1.exists())
+        self.assertTrue(agy_old_2.exists())
+
+        calls = []
+        with patch.object(app, 'docker_ready'), \
+             patch.object(app, 'container_is_running', return_value=True), \
+             patch.object(app, 'execute', side_effect=lambda cmd, **kw: calls.append(list(map(str, cmd)))):
+            app.main(['prune', 'pessoal', '--caches'])
+        self.assertEqual(len(calls), 1)
+        script = calls[0][-1]
+        self.assertIn('pnpm store prune --store-dir /vault/shared/cache/pnpm || true', script)
+        self.assertIn('[ ! -L "$HOME/.npm/_cacache" ]', script)
+        self.assertIn('[ ! -L "$HOME/.pnpm-store" ]', script)
+        self.assertFalse(agy_old_1.exists())
+        self.assertFalse(agy_old_2.exists())
+        self.assertTrue(agy_bin.exists())
+        self.assertTrue(agy_link_old.is_symlink())
+
 
 if __name__ == '__main__':
     unittest.main()
