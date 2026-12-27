@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -540,6 +541,353 @@ class HostTests(unittest.TestCase):
             app.main(['prune', '--host', '--dry-run'])
         self.assertNotIn('pessoal DinD', host_only.getvalue())
         self.assertIn('host Docker imagens', host_only.getvalue())
+
+    def test_prune_anonymous_volumes_safety_dry_run_and_host(self):
+        self.new('pessoal')
+        anon_dind_1 = 'a' * 64
+        anon_dind_2 = '0123456789abcdef' * 4
+        anon_host = 'f' * 64
+        bad_short = 'a' * 63
+        bad_long = 'a' * 65
+        bad_upper = 'A' * 64
+        named_vol = 'app_postgres_data'
+
+        with patch('sys.stdin.isatty', return_value=False), self.assertRaises(ValueError):
+            app.main(['prune', 'pessoal', '--anonymous-volumes'])
+        with patch('sys.stdin.isatty', return_value=True), patch('builtins.input', return_value='n'), \
+             patch.object(app, 'execute') as run:
+            app.main(['prune', 'pessoal', '--anonymous-volumes'])
+        run.assert_not_called()
+
+        def fake_capture(cmd):
+            cmd = [str(c) for c in cmd]
+            if cmd[0:3] == ['docker', 'exec', 'unit-test-pessoal-docker'] and 'volume' in cmd:
+                return 0, '\n'.join([anon_dind_1, named_vol, bad_short, bad_long, bad_upper, anon_dind_2]), ''
+            if cmd == ['docker', 'volume', 'ls', '-q', '-f', 'dangling=true']:
+                return 0, '\n'.join([anon_host, 'host_named_vol']), ''
+            return 1, '', ''
+
+        buf = io.StringIO()
+        with patch.object(app, 'capture_optional', side_effect=fake_capture), \
+             patch.object(app, 'execute') as run, \
+             contextlib.redirect_stdout(buf):
+            app.main(['prune', 'pessoal', '--anonymous-volumes', '--host', '--dry-run'])
+        run.assert_not_called()
+        preview = buf.getvalue()
+        self.assertIn(anon_dind_1, preview)
+        self.assertIn(anon_dind_2, preview)
+        self.assertIn(anon_host, preview)
+        self.assertNotIn(named_vol, preview)
+        self.assertNotIn('host_named_vol', preview)
+        self.assertNotIn(bad_upper, preview)
+
+        calls = []
+        with patch.object(app, 'docker_ready'), \
+             patch.object(app, 'container_is_running', return_value=True), \
+             patch.object(app, 'capture_optional', side_effect=fake_capture), \
+             patch.object(app, 'execute', side_effect=lambda cmd, **kw: calls.append(list(map(str, cmd)))):
+            app.main(['prune', 'pessoal', '--anonymous-volumes', '--yes'])
+        self.assertEqual(calls, [[
+            'docker', 'exec', 'unit-test-pessoal-docker', 'docker', '-H', app.DIND_SOCKET,
+            'volume', 'rm', anon_dind_1, anon_dind_2,
+        ]])
+
+        calls.clear()
+        with patch.object(app, 'docker_ready'), \
+             patch.object(app, 'container_is_running', return_value=True), \
+             patch.object(app, 'capture_optional', side_effect=fake_capture), \
+             patch.object(app, 'execute', side_effect=lambda cmd, **kw: calls.append(list(map(str, cmd)))):
+            app.main(['prune', '--anonymous-volumes', '--host', '--yes'])
+        self.assertIn([
+            'docker', 'exec', 'unit-test-pessoal-docker', 'docker', '-H', app.DIND_SOCKET,
+            'volume', 'rm', anon_dind_1, anon_dind_2,
+        ], calls)
+        self.assertIn(['docker', 'image', 'prune', '-f'], calls)
+        self.assertIn(['docker', 'volume', 'rm', anon_host], calls)
+        self.assertFalse(any(named_vol in c or 'host_named_vol' in c for c in calls))
+        self.assertFalse(any('volume' in c and 'prune' in c for c in calls))
+
+        calls.clear()
+        with patch.object(app, 'docker_ready'), \
+             patch.object(app, 'container_is_running', return_value=True), \
+             patch.object(app, 'capture_optional', return_value=(0, named_vol + '\n', '')), \
+             patch.object(app, 'execute', side_effect=lambda cmd, **kw: calls.append(list(map(str, cmd)))):
+            app.main(['prune', 'pessoal', '--anonymous-volumes', '--yes'])
+        self.assertEqual(calls, [])
+
+    def test_prune_vscode_cache_extensions_and_bins(self):
+        self.new('pessoal')
+        self.new('trabalho')
+        shared_ext = self.root / 'vault/shared/vscode-extensions'
+        shared_ext.mkdir(parents=True, exist_ok=True)
+        (shared_ext / 'ext.txt').write_text('KEEP')
+
+        vs_pessoal = self.root / 'vault/_local/pessoal/vscode-server'
+        ext_cache = vs_pessoal / 'extensionsCache'
+        (ext_cache / 'nested').mkdir(parents=True)
+        (ext_cache / 'cached.vsix').write_bytes(b'zip')
+        (ext_cache / 'nested/data.json').write_text('{}')
+        (vs_pessoal / 'extensions').symlink_to(shared_ext)
+
+        bin_dir = vs_pessoal / 'bin'
+        c_old = bin_dir / 'commit_old'
+        c_active = bin_dir / 'commit_active'
+        c_new = bin_dir / 'commit_new'
+        for d in (c_old, c_active, c_new):
+            (d / 'bin').mkdir(parents=True)
+            (d / 'bin/code-server').write_text('bin')
+        now = time.time()
+        os.utime(c_old, (now - 3000, now - 3000))
+        os.utime(c_active, (now - 2000, now - 2000))
+        os.utime(c_new, (now - 10, now - 10))
+
+        vs_trabalho_cache = self.root / 'vault/_local/trabalho/vscode-server/extensionsCache'
+        vs_trabalho_cache.mkdir(parents=True)
+        (vs_trabalho_cache / 'other.vsix').write_bytes(b'keep')
+
+        with patch.object(app, 'container_is_running', return_value=False):
+            app.main(['prune', 'pessoal', '--vscode-cache', '--dry-run'])
+        self.assertTrue((ext_cache / 'cached.vsix').exists())
+        self.assertTrue(c_old.exists())
+        self.assertTrue(c_active.exists())
+
+        def fake_ps(cmd):
+            if cmd[:3] == ['docker', 'exec', 'unit-test-pessoal'] and 'ps' in cmd:
+                return 0, 'node /home/vscode/.vscode-server/bin/commit_active/out/server-main.js\n', ''
+            return 1, '', ''
+
+        with patch.object(app, 'container_is_running', return_value=True), \
+             patch.object(app, 'capture_optional', side_effect=fake_ps):
+            app.main(['prune', 'pessoal', '--vscode-cache'])
+        self.assertTrue(ext_cache.is_dir())
+        self.assertEqual(list(ext_cache.iterdir()), [])
+        self.assertTrue((shared_ext / 'ext.txt').is_file())
+        self.assertFalse(c_old.exists())
+        self.assertTrue(c_active.exists())
+        self.assertTrue(c_new.exists())
+        self.assertTrue((vs_trabalho_cache / 'other.vsix').is_file())
+
+        # When container is stopped, only newest by mtime is retained.
+        with patch.object(app, 'container_is_running', return_value=False):
+            app.main(['prune', 'pessoal', '--vscode-cache'])
+        self.assertFalse(c_active.exists())
+        self.assertTrue(c_new.exists())
+
+    def test_prune_agent_data_and_retention_safety(self):
+        self.new('pessoal')
+        self.new('trabalho')
+        now = time.time()
+        old_ts = now - (45 * 86400)
+        mid_ts = now - (15 * 86400)
+        fresh_ts = now - (2 * 86400)
+
+        shared_bin = self.root / 'vault/shared/bin'
+        shared_bin.mkdir(parents=True, exist_ok=True)
+        (shared_bin / 'agy').write_text('ACTIVE')
+        (shared_bin / 'agy.1.5.24.old').write_text('OLD1')
+        (shared_bin / 'agy.tmp.old').write_text('OLD2')
+
+        # Codex daemon releases: symlink 'current' (container path), file 'current', and mtime fallback.
+        rel_pessoal = self.root / 'vault/codex/pessoal/packages/app-server-daemon/releases'
+        for ver, ts in (('0.1.0', old_ts), ('0.2.0', mid_ts), ('0.3.0', fresh_ts)):
+            (rel_pessoal / ver).mkdir(parents=True)
+            (rel_pessoal / ver / 'daemon').write_text(ver)
+            os.utime(rel_pessoal / ver, (ts, ts))
+        (self.root / 'vault/codex/pessoal/packages/app-server-daemon/current').symlink_to(
+            '/home/vscode/.codex/packages/app-server-daemon/releases/0.2.0'
+        )
+
+        rel_trabalho = self.root / 'vault/codex/trabalho/packages/app-server-daemon/releases'
+        for ver, ts in (('1.0.0', old_ts), ('2.0.0', fresh_ts)):
+            (rel_trabalho / ver).mkdir(parents=True)
+            os.utime(rel_trabalho / ver, (ts, ts))
+        (self.root / 'vault/codex/trabalho/packages/app-server-daemon/current').write_text('1.0.0\n')
+
+        rel_extra = self.root / 'vault/codex/extra/packages/app-server-daemon/releases'
+        for ver, ts in (('0.9.0', old_ts), ('1.1.0', fresh_ts)):
+            (rel_extra / ver).mkdir(parents=True)
+            os.utime(rel_extra / ver, (ts, ts))
+
+        # Critical files that must NEVER be removed even with ancient mtime.
+        protected_paths = [
+            self.root / 'vault/claude/pessoal/.credentials.json',
+            self.root / 'vault/claude/pessoal/.claude.json',
+            self.root / 'vault/claude/pessoal/settings.json',
+            self.root / 'vault/claude/pessoal/skills/my-skill/SKILL.md',
+            self.root / 'vault/claude/pessoal/memories/notes.md',
+            self.root / 'vault/codex/pessoal/auth.json',
+            self.root / 'vault/codex/pessoal/config.toml',
+            self.root / 'vault/codex/pessoal/skills/my-skill/SKILL.md',
+            self.root / 'vault/codex/pessoal/memories/mem.md',
+            self.root / 'vault/gh/pessoal/hosts.yml',
+            self.root / 'vault/gh/pessoal/.gitconfig',
+        ]
+        for p in protected_paths:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text('PROTECTED')
+            os.utime(p, (old_ts, old_ts))
+
+        claude_proj = self.root / 'vault/claude/pessoal/projects/proj-a'
+        (claude_proj / 'subagents').mkdir(parents=True)
+        (claude_proj / 'empty-old').mkdir(parents=True)
+        (claude_proj / 'memory').mkdir(parents=True)
+        (claude_proj / 'memories').mkdir(parents=True)
+        (claude_proj / 'skills').mkdir(parents=True)
+
+        c_old = claude_proj / 'old-sess.jsonl'
+        c_sub_old = claude_proj / 'subagents/agent-1.jsonl'
+        c_mid = claude_proj / 'mid-sess.jsonl'
+        c_fresh = claude_proj / 'fresh-sess.jsonl'
+        c_idx = claude_proj / 'sessions-index.json'
+        c_mem = claude_proj / 'memory/MEMORY.md'
+        c_mems = claude_proj / 'memories/keep.jsonl'
+        c_skl = claude_proj / 'skills/keep.jsonl'
+        for p, ts in ((c_old, old_ts), (c_sub_old, old_ts), (c_mid, mid_ts), (c_fresh, fresh_ts),
+                      (c_idx, old_ts), (c_mem, old_ts), (c_mems, old_ts), (c_skl, old_ts)):
+            p.write_text('data')
+            os.utime(p, (ts, ts))
+        os.utime(claude_proj / 'empty-old', (old_ts, old_ts))
+
+        codex_sess = self.root / 'vault/codex/pessoal/sessions'
+        x_old = codex_sess / '2025/01/01/rollout-old.jsonl'
+        x_mid = codex_sess / '2026/01/01/rollout-mid.jsonl'
+        x_fresh = codex_sess / '2026/02/01/rollout-fresh.jsonl'
+        for p, ts in ((x_old, old_ts), (x_mid, mid_ts), (x_fresh, fresh_ts)):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text('rollout')
+            os.utime(p, (ts, ts))
+
+        with patch('sys.stdin.isatty', return_value=False), self.assertRaises(ValueError):
+            app.main(['prune', '--agent-data'])
+        self.assertTrue((shared_bin / 'agy.1.5.24.old').exists())
+        self.assertTrue(c_old.exists())
+
+        for bad in (['--older-than', '10d'], ['--agent-data', '--older-than', '0'],
+                    ['--agent-data', '--older-than', '-3'], ['--agent-data', '--older-than', 'abc']):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                app.main(['prune', *bad, '--yes'])
+
+        app.main(['prune', '--agent-data', '--dry-run'])
+        self.assertTrue((shared_bin / 'agy.1.5.24.old').exists())
+        self.assertTrue((rel_pessoal / '0.1.0').exists())
+        self.assertTrue(c_old.exists())
+        self.assertTrue(x_old.exists())
+
+        app.main(['prune', '--agent-data', '--yes'])
+        self.assertTrue((shared_bin / 'agy').is_file())
+        self.assertFalse((shared_bin / 'agy.1.5.24.old').exists())
+        self.assertFalse((shared_bin / 'agy.tmp.old').exists())
+        self.assertEqual(sorted(p.name for p in rel_pessoal.iterdir()), ['0.2.0'])
+        self.assertEqual(sorted(p.name for p in rel_trabalho.iterdir()), ['1.0.0'])
+        self.assertEqual(sorted(p.name for p in rel_extra.iterdir()), ['1.1.0'])
+
+        self.assertFalse(c_old.exists())
+        self.assertFalse(c_sub_old.exists())
+        self.assertFalse((claude_proj / 'subagents').exists())
+        self.assertFalse((claude_proj / 'empty-old').exists())
+        self.assertTrue(c_mid.exists())
+        self.assertTrue(c_fresh.exists())
+        self.assertTrue(c_idx.exists())
+        self.assertTrue(c_mem.exists())
+        self.assertTrue(c_mems.exists())
+        self.assertTrue(c_skl.exists())
+
+        self.assertFalse(x_old.exists())
+        self.assertFalse((codex_sess / '2025').exists())
+        self.assertTrue(x_mid.exists())
+        self.assertTrue(x_fresh.exists())
+
+        app.main(['prune', '--agent-data', '--older-than', '10d', '--yes'])
+        self.assertFalse(c_mid.exists())
+        self.assertFalse(x_mid.exists())
+        self.assertTrue(c_fresh.exists())
+        self.assertTrue(x_fresh.exists())
+
+        for p in protected_paths:
+            self.assertTrue(p.exists(), str(p))
+
+    def test_prune_safe_auto_non_destructive_and_help(self):
+        self.new('pessoal')
+        self.new('nolimit')
+        cfg_p = app.env_config('pessoal')
+        cfg_p['docker_build_cache_limit'] = '5gb'
+        app.atomic_json(self.root / 'envs/pessoal/config.json', cfg_p)
+        cfg_n = app.env_config('nolimit')
+        cfg_n['docker_build_cache_limit'] = 'off'
+        app.atomic_json(self.root / 'envs/nolimit/config.json', cfg_n)
+
+        vs_cache = self.root / 'vault/_local/pessoal/vscode-server/extensionsCache'
+        vs_cache.mkdir(parents=True)
+        (vs_cache / 'ext.vsix').write_bytes(b'123')
+        vs_bin_old = self.root / 'vault/_local/pessoal/vscode-server/bin/old_commit'
+        vs_bin_new = self.root / 'vault/_local/pessoal/vscode-server/bin/new_commit'
+        vs_bin_old.mkdir(parents=True)
+        vs_bin_new.mkdir(parents=True)
+
+        shared_bin = self.root / 'vault/shared/bin'
+        shared_bin.mkdir(parents=True, exist_ok=True)
+        (shared_bin / 'agy').write_text('BIN')
+        (shared_bin / 'agy.0.1.old').write_text('OLD')
+
+        rel_dir = self.root / 'vault/codex/pessoal/packages/app-server-daemon/releases'
+        (rel_dir / '0.1.0').mkdir(parents=True)
+        (rel_dir / '0.2.0').mkdir(parents=True)
+        now = time.time()
+        os.utime(rel_dir / '0.1.0', (now - 1000, now - 1000))
+        os.utime(rel_dir / '0.2.0', (now - 10, now - 10))
+
+        old_ts = now - (90 * 86400)
+        claude_old = self.root / 'vault/claude/pessoal/projects/p/old.jsonl'
+        claude_old.parent.mkdir(parents=True)
+        claude_old.write_text('keep')
+        os.utime(claude_old, (old_ts, old_ts))
+
+        calls = []
+        with patch('sys.stdin.isatty', return_value=False), \
+             patch.object(app, 'docker_ready'), \
+             patch.object(app, 'container_is_running', return_value=True), \
+             patch.object(app, 'execute', side_effect=lambda cmd, **kw: calls.append(list(map(str, cmd)))):
+            app.main(['prune', '--safe-auto'])
+
+        self.assertIn(['docker', 'exec', 'unit-test-pessoal-docker', 'docker', '-H', app.DIND_SOCKET, 'image', 'prune', '-f'], calls)
+        self.assertIn(['docker', 'exec', 'unit-test-pessoal-docker', 'docker', '-H', app.DIND_SOCKET,
+                       'builder', 'prune', '-af', '--reserved-space', '5GB'], calls)
+        self.assertIn(['docker', 'exec', 'unit-test-nolimit-docker', 'docker', '-H', app.DIND_SOCKET,
+                       'builder', 'prune', '-af'], calls)
+        self.assertFalse(any('container' in c and 'prune' in c for c in calls))
+        self.assertFalse(any('volume' in c for c in calls))
+        self.assertFalse(any('-af' in c and 'image' in c for c in calls))
+        self.assertFalse(any('uv cache clean' in ' '.join(c) for c in calls))
+        self.assertTrue(any('uv cache prune' in ' '.join(c) for c in calls))
+
+        self.assertEqual(list(vs_cache.iterdir()), [])
+        self.assertTrue(vs_bin_old.is_dir())
+        self.assertTrue(vs_bin_new.is_dir())
+        self.assertTrue((shared_bin / 'agy').is_file())
+        self.assertFalse((shared_bin / 'agy.0.1.old').exists())
+        self.assertEqual(sorted(p.name for p in rel_dir.iterdir()), ['0.2.0'])
+        self.assertTrue(claude_old.is_file())
+
+        # Explicit --reserved-space overrides configured docker_build_cache_limit under --safe-auto.
+        calls.clear()
+        with patch('sys.stdin.isatty', return_value=False), \
+             patch.object(app, 'docker_ready'), \
+             patch.object(app, 'container_is_running', return_value=True), \
+             patch.object(app, 'execute', side_effect=lambda cmd, **kw: calls.append(list(map(str, cmd)))):
+            app.main(['prune', 'pessoal', '--safe-auto', '--reserved-space', '2gb'])
+        self.assertIn(['docker', 'exec', 'unit-test-pessoal-docker', 'docker', '-H', app.DIND_SOCKET,
+                       'builder', 'prune', '-af', '--reserved-space', '2GB'], calls)
+
+        for flag in ('--all', '--volumes', '--stopped-containers', '--anonymous-volumes'):
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                app.main(['prune', '--safe-auto', flag])
+
+        help_buf = io.StringIO()
+        with contextlib.redirect_stdout(help_buf):
+            app.main(['help'])
+        help_text = help_buf.getvalue()
+        for token in ('--safe-auto', '--anonymous-volumes', '--vscode-cache', '--agent-data', '--older-than'):
+            self.assertIn(token, help_text)
 
 
 if __name__ == '__main__':
