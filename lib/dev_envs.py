@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """dev-envs host controller. Standard library only; configuration is data."""
 import argparse
+import concurrent.futures
 import csv
 import io
 import datetime as dt
 import hashlib
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -17,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import types
 from urllib.parse import quote
 
@@ -28,12 +31,23 @@ ROOT = LIB_DIR.parents[0]
 CLIS = ('claude', 'codex', 'agy', 'gh')
 AUTO_UPDATE_MODES = ('auto', 'notify', 'off')
 DEFAULT_AUTO_UPDATE_MODE = 'auto'
+AUTO_PRUNE_MODES = ('notify', 'safe', 'off')
+DEFAULT_AUTO_PRUNE_MODE = 'notify'
+DEFAULT_DISK_WARN_FREE_GB = 20
+DEFAULT_DISK_WARN_USED_PERCENT = 85
 PROFILE_KEYS = {cli: cli.upper() + '_PROFILE' for cli in CLIS}
 HOST_ALIAS_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
+ANON_VOLUME_RE = re.compile(r'^[0-9a-f]{64}$')
 DEFAULT_DIND_CACHE_LIMIT = '10GB'
 DIND_SOCKET = 'unix:///run/dev-docker/docker.sock'
 SIZE_RE = re.compile(r'^([1-9]\d*)(B|KB|MB|GB|TB|KIB|MIB|GIB|TIB)$', re.IGNORECASE)
 SIZE_ZERO_RE = re.compile(r'^0(?:B|KB|MB|GB|TB|KIB|MIB|GIB|TIB)?$', re.IGNORECASE)
+DAYS_SPEC_RE = re.compile(r'^([1-9]\d*)d?$', re.IGNORECASE)
+DEFAULT_AGENT_RETENTION_DAYS = 30
+PROTECTED_AGENT_NAMES = frozenset({
+    '.credentials.json', 'auth.json', '.claude.json', 'config.toml',
+    'settings.json', 'hosts.yml', '.gitconfig', 'skills', 'memories',
+})
 SIZE_UNIT_MAP = {
     'b': 'B', 'kb': 'KB', 'mb': 'MB', 'gb': 'GB', 'tb': 'TB',
     'kib': 'KiB', 'mib': 'MiB', 'gib': 'GiB', 'tib': 'TiB',
@@ -112,6 +126,21 @@ def settings(required=True):
     mode = data.get('auto_update_mode')
     if mode is not None and mode not in AUTO_UPDATE_MODES:
         fail('Modo de auto-update inválido em settings.json: use auto, notify ou off.')
+    prune_mode = data.get('auto_prune_mode')
+    if prune_mode is not None and prune_mode not in AUTO_PRUNE_MODES:
+        fail('Modo de auto-prune inválido em settings.json: use notify, safe ou off.')
+    free_gb = data.get('disk_warn_free_gb')
+    if free_gb is not None and (
+        isinstance(free_gb, bool) or not isinstance(free_gb, (int, float))
+        or not math.isfinite(free_gb) or free_gb <= 0
+    ):
+        fail('Valor inválido para disk_warn_free_gb em settings.json: informe número > 0.')
+    used_pct = data.get('disk_warn_used_percent')
+    if used_pct is not None and (
+        isinstance(used_pct, bool) or not isinstance(used_pct, (int, float))
+        or not math.isfinite(used_pct) or not (1 <= used_pct <= 99)
+    ):
+        fail('Valor inválido para disk_warn_used_percent em settings.json: informe número entre 1 e 99.')
     return data
 
 
@@ -242,6 +271,7 @@ def ensure_dirs():
     for directory in ('vault/shared/bin', 'vault/shared/pnpm', 'vault/shared/skills',
                       'vault/shared/cache/uv', 'vault/shared/cache/pip',
                       'vault/shared/cache/npm', 'vault/shared/cache/pnpm',
+                      'vault/shared/cache/ms-playwright',
                       'vault/_state', 'vault/_local', 'vault/_history',
                       'workspaces/_transfer', 'backups'):
         (ROOT / directory).mkdir(parents=True, exist_ok=True)
@@ -352,7 +382,10 @@ def build(extra=()):
              *extra, ROOT / 'docker'])
 
 
-def up(env):
+def up(env, warn_disk=True):
+    if warn_disk:
+        import disk_guard
+        disk_guard.maybe_warn_low_disk(_self_module())
     docker_ready()
     ensure_dirs()
     try:
@@ -362,10 +395,10 @@ def up(env):
     compose(env, 'up', '-d', '--wait', '--wait-timeout', '180')
 
 
-def ensure_running(env):
+def ensure_running(env, warn_disk=True):
     env_config(env)
     if not running(env):
-        up(env)
+        up(env, warn_disk=warn_disk)
 
 
 def used_ports():
@@ -622,7 +655,10 @@ def setup(args):
     if not common:
         namespace = opts.namespace or 'dev-envs-' + hashlib.sha256(str(ROOT).encode()).hexdigest()[:6]
         common = {'version': 1, 'namespace': name(namespace), 'image': namespace + ':latest',
-                  'auto_update_mode': DEFAULT_AUTO_UPDATE_MODE}
+                  'auto_update_mode': DEFAULT_AUTO_UPDATE_MODE,
+                  'auto_prune_mode': DEFAULT_AUTO_PRUNE_MODE,
+                  'disk_warn_free_gb': DEFAULT_DISK_WARN_FREE_GB,
+                  'disk_warn_used_percent': DEFAULT_DISK_WARN_USED_PERCENT}
         atomic_json(ROOT / '.dev-envs/settings.json', common)
     for entry in entries:
         env = entry['name']
@@ -640,8 +676,8 @@ def setup(args):
     if not opts.no_build:
         build()
     if opts.start:
-        for env in env_names():
-            up(env)
+        for idx, env in enumerate(env_names()):
+            up(env, warn_disk=(idx == 0))
     print('Configuração pronta. Veja ./bin/dev-ctl status e ./bin/dev-ctl help.')
 
 
@@ -753,6 +789,8 @@ def install_commands():
     atomic_json(ROOT / '.dev-envs/settings.json', common)
     import updater
     updater.maybe_setup_systemd_on_install(_self_module())
+    import disk_guard
+    disk_guard.maybe_setup_systemd_on_install(_self_module())
     print('Comandos instalados em ~/.local/bin. Abra outro terminal ou execute: source ~/.bashrc')
 
 
@@ -785,8 +823,8 @@ def switch(env, cli, profile):
     print(f'{env}: {cli} -> {profile}. Novos processos usarão o perfil selecionado.')
 
 
-def exec_container(env, command, interactive=False, workdir=None):
-    ensure_running(env)
+def exec_container(env, command, interactive=False, workdir=None, warn_disk=True):
+    ensure_running(env, warn_disk=warn_disk)
     args = ['docker', 'exec']
     if interactive:
         args += ['-it']
@@ -1050,7 +1088,7 @@ def archive(output, public=False):
                             continue
                         if rel.parts[:2] in (('vault', '_local'), ('vault', '_history'), ('vault', 'shared')):
                             continue
-                        if rel.as_posix() == 'vault/_state/updates.json':
+                        if rel.as_posix() in ('vault/_state/updates.json', 'vault/_state/disk.json', 'vault/_state/prune.lock'):
                             continue
                         if path.name == 'compose.generated.json' or any(p in ('cache', '.tmp', 'tmp') for p in rel.parts):
                             continue
@@ -1124,11 +1162,14 @@ def format_bytes(num_bytes):
         value /= 1000
 
 
-def dir_size(path):
-    """Return actual disk usage in bytes under path without following symlinks."""
-    root = Path(path)
-    if not root.exists() or root.is_symlink():
-        return 0
+def _dir_size_python(root):
+    """Walk directory tree with os.scandir, counting physical disk blocks without following symlinks."""
+    if root.is_file():
+        try:
+            st = root.stat(follow_symlinks=False)
+            return st.st_blocks * 512 if hasattr(st, 'st_blocks') else st.st_size
+        except OSError:
+            return 0
     total = 0
     seen_inodes = set()
     stack = [root]
@@ -1157,6 +1198,62 @@ def dir_size(path):
     return total
 
 
+def dir_size(path):
+    """Return actual disk usage in bytes under path without following symlinks."""
+    root = Path(path)
+    if root.is_symlink() or not root.exists():
+        return 0
+    if sys.platform.startswith('linux'):
+        du_bin = shutil.which('du')
+        if du_bin:
+            try:
+                result = subprocess.run(
+                    [du_bin, '-B1', '-s', '--', str(root)],
+                    capture_output=True, text=True,
+                )
+                if result.returncode == 0:
+                    head = result.stdout.split(None, 1)
+                    if head and head[0].isdigit():
+                        return int(head[0])
+            except (OSError, subprocess.SubprocessError):
+                pass
+    return _dir_size_python(root)
+
+
+def _non_symlink_subdirs(directory):
+    """Return sorted non-symlink subdirectories under directory."""
+    if directory.is_symlink() or not directory.is_dir():
+        return []
+    try:
+        return sorted(p for p in directory.iterdir() if not p.is_symlink() and p.is_dir())
+    except OSError:
+        return []
+
+
+def _classify_dangling_volumes(output):
+    """Classify `docker volume ls -q -f dangling=true` lines into (total, anonymous, named)."""
+    volumes = [line.strip() for line in output.splitlines() if line.strip()]
+    anonymous = sum(1 for vol in volumes if ANON_VOLUME_RE.fullmatch(vol))
+    return len(volumes), anonymous, len(volumes) - anonymous
+
+
+def _parse_du_top(output, exclude_paths=(), limit=5):
+    """Parse `du -skx` output into top entries sorted descending by byte size."""
+    excluded = set(exclude_paths)
+    items = []
+    for line in output.splitlines():
+        parts = line.rstrip('\r\n').split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        kb = int(parts[0])
+        entry_path = parts[1]
+        if kb <= 0 or not entry_path or entry_path in excluded:
+            continue
+        items.append({'path': entry_path, 'bytes': kb * 1024})
+    items.sort(key=lambda item: (-item['bytes'], item['path']))
+    return items[:limit]
+
+
 def parse_docker_df(output):
     """Parse line-delimited JSON objects emitted by `docker system df --format '{{json .}}'`."""
     items = []
@@ -1179,51 +1276,121 @@ def dind_disk_report(env):
     """Collect read-only Docker disk usage inside an environment's DinD daemon."""
     dind = container_name(env) + '-docker'
     if not container_is_running(dind):
-        return {'running': False, 'df': [], 'stopped_containers': [], 'dangling_images': 0}
+        return {
+            'running': False,
+            'df': [],
+            'stopped_containers': [],
+            'dangling_images': 0,
+            'dangling_volumes': 0,
+            'anonymous_dangling_volumes': 0,
+            'named_dangling_volumes': 0,
+        }
     base = ['docker', 'exec', dind, 'docker', '-H', DIND_SOCKET]
-    rc, df_out, _ = capture_optional([*base, 'system', 'df', '--format', '{{json .}}'])
-    _, stopped_out, _ = capture_optional(
-        [*base, 'ps', '-a', '--filter', 'status=created', '--filter', 'status=exited', '--format', '{{.Names}}'])
-    _, dangling_out, _ = capture_optional([*base, 'image', 'ls', '-f', 'dangling=true', '-q'])
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        fut_df = pool.submit(capture_optional, [*base, 'system', 'df', '--format', '{{json .}}'])
+        fut_stopped = pool.submit(
+            capture_optional,
+            [*base, 'ps', '-a', '--filter', 'status=created', '--filter', 'status=exited', '--format', '{{.Names}}'],
+        )
+        fut_img = pool.submit(capture_optional, [*base, 'image', 'ls', '-f', 'dangling=true', '-q'])
+        fut_vol = pool.submit(capture_optional, [*base, 'volume', 'ls', '-q', '-f', 'dangling=true'])
+        rc, df_out, _ = fut_df.result()
+        _, stopped_out, _ = fut_stopped.result()
+        _, dangling_out, _ = fut_img.result()
+        rc_vol, vol_out, _ = fut_vol.result()
     stopped = [line for line in stopped_out.splitlines() if line.strip()]
     dangling = [line for line in dangling_out.splitlines() if line.strip()]
+    if rc_vol == 0:
+        dangling_vols, anon_vols, named_vols = _classify_dangling_volumes(vol_out)
+    else:
+        dangling_vols = anon_vols = named_vols = 0
     return {
         'running': rc == 0,
         'df': parse_docker_df(df_out) if rc == 0 else [],
         'stopped_containers': stopped,
         'dangling_images': len(dangling),
+        'dangling_volumes': dangling_vols,
+        'anonymous_dangling_volumes': anon_vols,
+        'named_dangling_volumes': named_vols,
     }
 
 
 def container_deep_report(env):
-    """Collect writable-layer and internal directory usage for a running dev container."""
+    """Collect writable-layer, internal directory usage and top /tmp/cache entries for a running container."""
     cname = container_name(env)
     if not container_is_running(cname):
         return None
-    rc_sz, size_out, _ = capture_optional(
-        ['docker', 'ps', '-a', '--filter', f'name=^/{cname}$', '--size', '--format', '{{.Size}}'])
-    _, du_out, _ = capture_optional(['docker', 'exec', cname, 'sh', '-c', 'du -skx /tmp "$HOME" 2>/dev/null || true'])
+    tmp_cmd = (
+        '[ -d /tmp ] && [ ! -L /tmp ] && '
+        'du -akx -d 1 /tmp 2>/dev/null | awk -F "\\t" \'$2 != "/tmp"\' | sort -rn | head -n 5 || true'
+    )
+    cache_cmd = (
+        '{ '
+        'if [ -d "$HOME/.cache" ] && [ ! -L "$HOME/.cache" ]; then '
+        'du -akx -d 1 "$HOME/.cache" 2>/dev/null | awk -F "\\t" -v p="$HOME/.cache" \'$2 != p\' | sort -rn | head -n 5; '
+        'fi; '
+        'for d in "$HOME/.npm" "$HOME/.pnpm-store"; do '
+        'if [ -d "$d" ] && [ ! -L "$d" ]; then du -skx "$d" 2>/dev/null; fi; '
+        'done; '
+        '} | sort -rn | head -n 5 || true'
+    )
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        fut_sz = pool.submit(
+            capture_optional,
+            ['docker', 'ps', '-a', '--filter', f'name=^/{cname}$', '--size', '--format', '{{.Size}}'],
+        )
+        fut_paths = pool.submit(
+            capture_optional,
+            ['docker', 'exec', cname, 'sh', '-c', 'du -skx /tmp "$HOME" 2>/dev/null || true'],
+        )
+        fut_tmp = pool.submit(
+            capture_optional,
+            ['docker', 'exec', cname, 'sh', '-c', tmp_cmd],
+        )
+        fut_cache = pool.submit(
+            capture_optional,
+            ['docker', 'exec', cname, 'sh', '-c', cache_cmd],
+        )
+        rc_sz, size_out, _ = fut_sz.result()
+        _, du_out, _ = fut_paths.result()
+        _, top_tmp_out, _ = fut_tmp.result()
+        _, top_cache_out, _ = fut_cache.result()
     paths = {}
     for line in du_out.splitlines():
-        parts = line.split(None, 1)
+        parts = line.rstrip('\r\n').split(None, 1)
         if len(parts) == 2 and parts[0].isdigit():
             paths[parts[1]] = int(parts[0]) * 1024
+    excluded_cache = {f'{p}/.cache' for p in paths if p != '/tmp'}
     return {
         'docker_size': size_out if rc_sz == 0 and size_out else None,
         'paths_bytes': paths,
+        'top_tmp': _parse_du_top(top_tmp_out, exclude_paths={'/tmp'}, limit=5),
+        'top_cache': _parse_du_top(top_cache_out, exclude_paths=excluded_cache, limit=5),
     }
 
 
 def host_docker_report(deep=False):
     """Collect host Docker summary without mutating state."""
-    rc_vol, vol_out, _ = capture_optional(['docker', 'volume', 'ls', '-q', '-f', 'dangling=true'])
-    dangling_volumes = len([line for line in vol_out.splitlines() if line.strip()]) if rc_vol == 0 else None
-    df_items = []
     if deep:
-        rc_df, df_out, _ = capture_optional(['docker', 'system', 'df', '--format', '{{json .}}'])
-        if rc_df == 0:
-            df_items = parse_docker_df(df_out)
-    return {'dangling_volumes': dangling_volumes, 'df': df_items}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            fut_vol = pool.submit(capture_optional, ['docker', 'volume', 'ls', '-q', '-f', 'dangling=true'])
+            fut_df = pool.submit(capture_optional, ['docker', 'system', 'df', '--format', '{{json .}}'])
+            rc_vol, vol_out, _ = fut_vol.result()
+            rc_df, df_out, _ = fut_df.result()
+    else:
+        rc_vol, vol_out, _ = capture_optional(['docker', 'volume', 'ls', '-q', '-f', 'dangling=true'])
+        rc_df, df_out = 1, ''
+    if rc_vol == 0:
+        dangling_volumes, anon_volumes, named_volumes = _classify_dangling_volumes(vol_out)
+    else:
+        dangling_volumes = anon_volumes = named_volumes = None
+    df_items = parse_docker_df(df_out) if deep and rc_df == 0 else []
+    return {
+        'dangling_volumes': dangling_volumes,
+        'anonymous_dangling_volumes': anon_volumes,
+        'named_dangling_volumes': named_volumes,
+        'df': df_items,
+    }
 
 
 def disk(args):
@@ -1233,48 +1400,87 @@ def disk(args):
     parser.add_argument('target', nargs='?', default='all', help='Ambiente ou all')
     parser.add_argument('--json', action='store_true', dest='as_json', help='Saída estruturada em JSON')
     parser.add_argument('--deep', action='store_true',
-                        help='Incluir camada gravável dos containers e resumo completo do Docker no host')
+                        help='Incluir camada gravável dos containers, breakdowns do cofre e Docker do host')
     opts = parser.parse_args(args)
     settings()
-    targets = env_names() if opts.target == 'all' else [name(opts.target)]
-    for env in targets:
-        env_config(env)
+    all_envs = env_names()
+    targets = all_envs if opts.target == 'all' else [name(opts.target)]
+    cfgs = {env: env_config(env) for env in targets}
     usage = shutil.disk_usage(ROOT)
     vault_root = ROOT / 'vault'
-    report = {
-        'root': str(ROOT),
-        'host_disk': {
-            'total_bytes': usage.total,
-            'used_bytes': usage.used,
-            'free_bytes': usage.free,
-            'used_percent': round(usage.used * 100 / usage.total, 1) if usage.total else 0.0,
-        },
-        'vault': {
-            'total_bytes': dir_size(vault_root),
-            'shared_bytes': dir_size(vault_root / 'shared'),
-            'shared_cache_bytes': dir_size(vault_root / 'shared/cache'),
-            'shared_extensions_bytes': dir_size(vault_root / 'shared/vscode-extensions'),
-            'local_bytes': dir_size(vault_root / '_local'),
-            'profiles_bytes': {cli: dir_size(vault_root / cli) for cli in CLIS},
-        },
-        'host_docker': host_docker_report(deep=opts.deep),
-        'environments': [],
-    }
-    for env in targets:
-        cfg = env_config(env)
-        entry = {
-            'name': env,
-            'container': container_name(env),
-            'running': running(env),
-            'dind_cache_limit': dind_cache_limit(cfg) or 'off',
-            'workspace_bytes': dir_size(ROOT / 'workspaces' / env),
-            'local_bytes': dir_size(vault_root / '_local' / env),
-            'history_bytes': dir_size(vault_root / '_history' / env),
-            'dind': dind_disk_report(env),
+    max_workers = min(16, max(4, (os.cpu_count() or 4) * 2))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        vault_futures = {
+            'total_bytes': pool.submit(dir_size, vault_root),
+            'shared_bytes': pool.submit(dir_size, vault_root / 'shared'),
+            'shared_cache_bytes': pool.submit(dir_size, vault_root / 'shared/cache'),
+            'shared_extensions_bytes': pool.submit(dir_size, vault_root / 'shared/vscode-extensions'),
+            'local_bytes': pool.submit(dir_size, vault_root / '_local'),
         }
+        profile_futures = {cli: pool.submit(dir_size, vault_root / cli) for cli in CLIS}
+        shared_cache_futures = {}
+        vscode_server_futures = {}
+        claude_projects_futures = {}
+        codex_packages_futures = {}
         if opts.deep:
-            entry['container_layers'] = container_deep_report(env)
-        report['environments'].append(entry)
+            for sub in _non_symlink_subdirs(vault_root / 'shared/cache'):
+                shared_cache_futures[sub.name] = pool.submit(dir_size, sub)
+            local_envs = sorted(set(all_envs) | {p.name for p in _non_symlink_subdirs(vault_root / '_local')})
+            for env_name in local_envs:
+                vscode_server_futures[env_name] = pool.submit(dir_size, vault_root / '_local' / env_name / 'vscode-server')
+            for prof in _non_symlink_subdirs(vault_root / 'claude'):
+                claude_projects_futures[prof.name] = pool.submit(dir_size, prof / 'projects')
+            for prof in _non_symlink_subdirs(vault_root / 'codex'):
+                codex_packages_futures[prof.name] = pool.submit(dir_size, prof / 'packages')
+        host_docker_fut = pool.submit(host_docker_report, opts.deep)
+        env_futures = {}
+        for env in targets:
+            env_futures[env] = {
+                'running': pool.submit(running, env),
+                'workspace_bytes': pool.submit(dir_size, ROOT / 'workspaces' / env),
+                'local_bytes': pool.submit(dir_size, vault_root / '_local' / env),
+                'history_bytes': pool.submit(dir_size, vault_root / '_history' / env),
+                'dind': pool.submit(dind_disk_report, env),
+                'container_layers': pool.submit(container_deep_report, env) if opts.deep else None,
+            }
+
+        vault_report = {k: fut.result() for k, fut in vault_futures.items()}
+        vault_report['profiles_bytes'] = {cli: fut.result() for cli, fut in profile_futures.items()}
+        if opts.deep:
+            vault_report['shared_cache_breakdown'] = {k: fut.result() for k, fut in shared_cache_futures.items()}
+            vault_report['vscode_server_bytes'] = {k: fut.result() for k, fut in vscode_server_futures.items()}
+            vault_report['claude_projects_bytes'] = {k: fut.result() for k, fut in claude_projects_futures.items()}
+            vault_report['codex_packages_bytes'] = {k: fut.result() for k, fut in codex_packages_futures.items()}
+
+        environments = []
+        for env in targets:
+            futs = env_futures[env]
+            entry = {
+                'name': env,
+                'container': container_name(env),
+                'running': futs['running'].result(),
+                'dind_cache_limit': dind_cache_limit(cfgs[env]) or 'off',
+                'workspace_bytes': futs['workspace_bytes'].result(),
+                'local_bytes': futs['local_bytes'].result(),
+                'history_bytes': futs['history_bytes'].result(),
+                'dind': futs['dind'].result(),
+            }
+            if opts.deep:
+                entry['container_layers'] = futs['container_layers'].result()
+            environments.append(entry)
+
+        report = {
+            'root': str(ROOT),
+            'host_disk': {
+                'total_bytes': usage.total,
+                'used_bytes': usage.used,
+                'free_bytes': usage.free,
+                'used_percent': round(usage.used * 100 / usage.total, 1) if usage.total else 0.0,
+            },
+            'vault': vault_report,
+            'host_docker': host_docker_fut.result(),
+            'environments': environments,
+        }
     if opts.as_json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return
@@ -1287,9 +1493,29 @@ def disk(args):
           f"extensões: {format_bytes(v['shared_extensions_bytes'])}, _local: {format_bytes(v['local_bytes'])}]")
     prof_summary = ', '.join(f'{cli}: {format_bytes(sz)}' for cli, sz in v['profiles_bytes'].items())
     print(f"  Perfis: {prof_summary}")
+    if opts.deep:
+        if v.get('shared_cache_breakdown'):
+            cache_summary = ', '.join(
+                f'{k}: {format_bytes(sz)}'
+                for k, sz in sorted(v['shared_cache_breakdown'].items(), key=lambda kv: (-kv[1], kv[0]))
+            )
+            print(f"  Shared cache: {cache_summary}")
+        if v.get('vscode_server_bytes'):
+            vsc_summary = ', '.join(f'{e}: {format_bytes(sz)}' for e, sz in v['vscode_server_bytes'].items())
+            print(f"  VS Code Server (_local): {vsc_summary}")
+        if v.get('claude_projects_bytes'):
+            cp_summary = ', '.join(f'{p}: {format_bytes(sz)}' for p, sz in v['claude_projects_bytes'].items())
+            print(f"  Claude projects: {cp_summary}")
+        if v.get('codex_packages_bytes'):
+            cx_summary = ', '.join(f'{p}: {format_bytes(sz)}' for p, sz in v['codex_packages_bytes'].items())
+            print(f"  Codex packages: {cx_summary}")
     hdock = report['host_docker']
     if hdock['dangling_volumes'] is not None:
-        print(f"Docker do host: {hdock['dangling_volumes']} volume(s) sem vínculo")
+        if hdock['dangling_volumes']:
+            print(f"Docker do host: {hdock['dangling_volumes']} volume(s) sem vínculo "
+                  f"({hdock['anonymous_dangling_volumes']} anônimo(s), {hdock['named_dangling_volumes']} nomeado(s))")
+        else:
+            print(f"Docker do host: {hdock['dangling_volumes']} volume(s) sem vínculo")
     for row in hdock['df']:
         print(f"  {row['type']}: {row['size']} (total={row['total_count']}, ativos={row['active']}, liberável={row['reclaimable']})")
     if not report['environments']:
@@ -1308,6 +1534,9 @@ def disk(args):
                       f"({', '.join(dind['stopped_containers'][:5])}); podem reter imagens e cache.")
             if dind['dangling_images']:
                 print(f"  Aviso: {dind['dangling_images']} imagem(ns) <none> no DinD.")
+            if dind.get('dangling_volumes'):
+                print(f"  Aviso DinD: {dind['dangling_volumes']} volume(s) sem vínculo "
+                      f"({dind['anonymous_dangling_volumes']} anônimo(s), {dind['named_dangling_volumes']} nomeado(s)).")
         else:
             print('  DinD: daemon parado/indisponível')
         clayers = env_item.get('container_layers')
@@ -1317,8 +1546,27 @@ def disk(args):
             if clayers['paths_bytes']:
                 parts = ', '.join(f'{p}: {format_bytes(sz)}' for p, sz in clayers['paths_bytes'].items())
                 print(f"  Pastas internas: {parts}")
+            if clayers.get('top_tmp'):
+                parts = ', '.join(f"{item['path']}: {format_bytes(item['bytes'])}" for item in clayers['top_tmp'])
+                print(f"  Top /tmp: {parts}")
+            if clayers.get('top_cache'):
+                parts = ', '.join(f"{item['path']}: {format_bytes(item['bytes'])}" for item in clayers['top_cache'])
+                print(f"  Top caches HOME: {parts}")
     if not opts.deep:
         print('\nDica: use --deep para inspecionar a camada gravável (/tmp e home) dos containers e o Docker do host.')
+
+
+def normalize_tmp_age(value, label='Idade máxima de /tmp'):
+    """Validate and normalize a /tmp retention age in hours (e.g., 48, 48h, 0, off)."""
+    if not isinstance(value, str):
+        fail(f'{label} inválida: informe horas como 48 ou 48h (ou 0/off para desativar).')
+    text = value.strip().lower()
+    if text in ('0', '0h', 'off', 'false', 'disabled'):
+        return 'off' if text in ('off', 'false', 'disabled') else '0'
+    match = re.fullmatch(r'(\d+(?:\.\d+)?)h?', text)
+    if not match or float(match.group(1)) <= 0:
+        fail(f'{label} inválida: informe horas positivas como 48 ou 48h (ou 0/off para desativar).')
+    return match.group(1)
 
 
 def run_prune_step(label, cmd, dry_run):
@@ -1330,13 +1578,262 @@ def run_prune_step(label, cmd, dry_run):
     execute(cmd)
 
 
+def parse_older_than_days(value):
+    """Parse a positive day retention specification such as '30d' or '30'."""
+    if isinstance(value, bool):
+        fail('Prazo inválido em --older-than: informe dias positivos (ex.: 30 ou 30d).')
+    text = str(value).strip()
+    match = DAYS_SPEC_RE.fullmatch(text)
+    if not match:
+        fail('Prazo inválido em --older-than: informe um inteiro positivo de dias (ex.: 30 ou 30d).')
+    return int(match.group(1))
+
+
+def _remove_fs_entry(path, label, dry_run):
+    """Remove a file, symlink, or directory without following symlinks."""
+    if dry_run:
+        print(f'[dry-run] {label}: remover {path}')
+        return
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def prune_anonymous_volumes(label, base_cmd, dry_run):
+    """Remove only dangling Docker volumes matching ^[0-9a-f]{64}$ (never named volumes)."""
+    rc, out, err = capture_optional([*base_cmd, 'volume', 'ls', '-q', '-f', 'dangling=true'])
+    if rc != 0:
+        if dry_run:
+            print(f'[dry-run] {label}: removeria volumes dangling ^[0-9a-f]{{64}}$ (daemon indisponível na simulação).')
+            return 0
+        fail(f'Falha ao listar volumes em {label}: {err or "erro desconhecido"}')
+    anon_vols = [line.strip() for line in out.splitlines() if ANON_VOLUME_RE.fullmatch(line.strip())]
+    if not anon_vols:
+        prefix = '[dry-run] ' if dry_run else ''
+        print(f'{prefix}{label}: nenhum volume anônimo (64 hex) sem vínculo encontrado.')
+        return 0
+    for idx in range(0, len(anon_vols), 100):
+        run_prune_step(label, [*base_cmd, 'volume', 'rm', *anon_vols[idx:idx + 100]], dry_run)
+    return len(anon_vols)
+
+
+def active_vscode_server_commits(cname, candidate_names):
+    """Return commit dir names referenced by an active code-server or node process in cname."""
+    if not candidate_names or not container_is_running(cname):
+        return set()
+    rc, out, _ = capture_optional(['docker', 'exec', cname, 'ps', '-eo', 'comm=,args='])
+    if rc != 0 or not out:
+        return set()
+    candidates = set(candidate_names)
+    active = set()
+    for line in out.splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        comm = text.split(None, 1)[0]
+        for match in re.finditer(r'vscode-server/bin/([^/\s]+)', text):
+            if match.group(1) in candidates:
+                active.add(match.group(1))
+        if comm in ('node', 'code-server') or 'code-server' in text or 'vscode-server' in text:
+            for commit in candidates:
+                if re.search(rf'/bin/{re.escape(commit)}(?:/|\s|$)', text):
+                    active.add(commit)
+    return active
+
+
+def prune_vscode_extensions_cache(env, dry_run):
+    """Clean cached extension packages under vault/_local/<env>/vscode-server/extensionsCache/*."""
+    cache_dir = ROOT / 'vault/_local' / env / 'vscode-server/extensionsCache'
+    if cache_dir.is_symlink() or not cache_dir.is_dir():
+        return 0
+    entries = sorted(cache_dir.iterdir(), key=lambda p: p.name)
+    if not entries:
+        return 0
+    if not dry_run:
+        print(f'-> {env} vscode extensionsCache ({len(entries)} item(ns))')
+    for entry in entries:
+        _remove_fs_entry(entry, f'{env} vscode extensionsCache', dry_run)
+    return len(entries)
+
+
+def prune_vscode_old_bins(env, dry_run):
+    """Prune old commit dirs under vscode-server/bin/* keeping newest by mtime and any active one."""
+    bin_dir = ROOT / 'vault/_local' / env / 'vscode-server/bin'
+    if bin_dir.is_symlink() or not bin_dir.is_dir():
+        return 0
+    commit_dirs = [p for p in sorted(bin_dir.iterdir(), key=lambda x: x.name)
+                   if not p.is_symlink() and p.is_dir()]
+    if len(commit_dirs) <= 1:
+        return 0
+    newest = max(commit_dirs, key=lambda p: (p.lstat().st_mtime_ns, p.name))
+    keep = {newest.name}
+    keep.update(active_vscode_server_commits(container_name(env), [p.name for p in commit_dirs]))
+    stale = [p for p in commit_dirs if p.name not in keep]
+    if not stale:
+        return 0
+    kept_label = ', '.join(sorted(keep))
+    if not dry_run:
+        print(f'-> {env} vscode bin (mantendo: {kept_label})')
+    for entry in stale:
+        _remove_fs_entry(entry, f'{env} vscode bin (mantendo: {kept_label})', dry_run)
+    return len(stale)
+
+
+def prune_agy_old_binaries(dry_run):
+    """Remove orphaned vault/shared/bin/agy.*.old files."""
+    shared_bin = ROOT / 'vault/shared/bin'
+    if shared_bin.is_symlink() or not shared_bin.is_dir():
+        return 0
+    stale = [p for p in sorted(shared_bin.glob('agy.*.old'), key=lambda x: x.name)
+             if not p.is_symlink() and p.is_file()]
+    if not stale:
+        return 0
+    if not dry_run:
+        print(f'-> agy binários órfãos ({len(stale)} arquivo(s))')
+    for entry in stale:
+        _remove_fs_entry(entry, 'agy binários órfãos', dry_run)
+    return len(stale)
+
+
+def resolve_codex_current_release(daemon_dir, release_names):
+    """Resolve the release name referenced by app-server-daemon 'current' symlink or file."""
+    for cur in (daemon_dir / 'current', daemon_dir / 'releases/current'):
+        if cur.is_symlink():
+            raw_target = os.readlink(cur).rstrip('/')
+            parts = PurePosixPath(raw_target).parts
+            if 'releases' in parts:
+                idx = parts.index('releases')
+                if idx + 1 < len(parts) and parts[idx + 1] in release_names:
+                    return parts[idx + 1]
+            leaf = PurePosixPath(raw_target).name
+            if leaf in release_names:
+                return leaf
+            try:
+                rel = cur.resolve().relative_to((daemon_dir / 'releases').resolve())
+                if rel.parts and rel.parts[0] in release_names:
+                    return rel.parts[0]
+            except (OSError, ValueError):
+                pass
+        elif cur.is_file():
+            text = cur.read_text(encoding='utf-8', errors='replace').strip()
+            if not text:
+                continue
+            first = text.splitlines()[0].strip().rstrip('/')
+            if first in release_names:
+                return first
+            parts = PurePosixPath(first).parts
+            if 'releases' in parts:
+                idx = parts.index('releases')
+                if idx + 1 < len(parts) and parts[idx + 1] in release_names:
+                    return parts[idx + 1]
+            leaf = PurePosixPath(first).name
+            for candidate in (leaf, leaf.lstrip('v'), f'v{leaf}'):
+                if candidate in release_names:
+                    return candidate
+    return None
+
+
+def prune_codex_daemon_releases(codex_profiles, dry_run):
+    """Remove old Codex app-server-daemon releases keeping current or newest by mtime."""
+    removed = 0
+    for profile in codex_profiles:
+        daemon_dir = ROOT / 'vault/codex' / profile / 'packages/app-server-daemon'
+        releases_dir = daemon_dir / 'releases'
+        if daemon_dir.is_symlink() or releases_dir.is_symlink() or not releases_dir.is_dir():
+            continue
+        release_dirs = [p for p in sorted(releases_dir.iterdir(), key=lambda x: x.name)
+                        if not p.is_symlink() and p.is_dir()]
+        if len(release_dirs) <= 1:
+            continue
+        kept = resolve_codex_current_release(daemon_dir, {p.name for p in release_dirs})
+        if kept is None:
+            kept = max(release_dirs, key=lambda p: (p.lstat().st_mtime_ns, p.name)).name
+        stale = [p for p in release_dirs if p.name != kept]
+        if not stale:
+            continue
+        if not dry_run:
+            print(f'-> codex ({profile}) app-server-daemon releases (mantendo: {kept})')
+        for entry in stale:
+            _remove_fs_entry(entry, f'codex ({profile}) releases (mantendo: {kept})', dry_run)
+            removed += 1
+    return removed
+
+
+def _prune_session_tree(root_dir, cutoff_ts, label, dry_run, only_jsonl=False):
+    """Prune expired session files and resulting empty subdirectories under root_dir."""
+    if root_dir.is_symlink() or not root_dir.is_dir():
+        return 0
+    skip_names = PROTECTED_AGENT_NAMES | ({'memory'} if only_jsonl else set())
+    removed_files = 0
+    pending_dirs = []
+
+    def _walk(directory, is_root):
+        nonlocal removed_files
+        orig_mtime = directory.lstat().st_mtime
+        kept_any = False
+        had_removed = False
+        for entry in sorted(directory.iterdir(), key=lambda p: p.name):
+            if entry.name in skip_names or entry.is_symlink():
+                kept_any = True
+                continue
+            if entry.is_dir():
+                sub_removed, sub_had = _walk(entry, False)
+                if sub_had:
+                    had_removed = True
+                if not sub_removed:
+                    kept_any = True
+            elif entry.is_file():
+                if only_jsonl and entry.suffix != '.jsonl':
+                    kept_any = True
+                    continue
+                if entry.lstat().st_mtime < cutoff_ts:
+                    _remove_fs_entry(entry, label, dry_run)
+                    had_removed = True
+                    removed_files += 1
+                else:
+                    kept_any = True
+            else:
+                kept_any = True
+        if not is_root and not kept_any and (had_removed or orig_mtime < cutoff_ts):
+            pending_dirs.append(directory)
+            return True, True
+        return False, had_removed
+
+    _walk(root_dir, True)
+    for empty_dir in pending_dirs:
+        if dry_run:
+            print(f'[dry-run] {label}: remover pasta vazia {empty_dir}')
+        else:
+            empty_dir.rmdir()
+    return removed_files + len(pending_dirs)
+
+
+def target_agent_profiles(cli, target_arg):
+    """Return sorted profile names for cli matching target_arg ('all' or env name)."""
+    base = ROOT / 'vault' / cli
+    if base.is_symlink() or not base.is_dir():
+        return []
+    if target_arg == 'all':
+        return [p.name for p in sorted(base.iterdir(), key=lambda x: x.name)
+                if not p.is_symlink() and p.is_dir()]
+    prof = active_profiles(target_arg)[cli]
+    pdir = base / prof
+    return [prof] if (not pdir.is_symlink() and pdir.is_dir()) else []
+
+
 def prune(args):
-    """Clean build caches, dangling resources and package caches safely without restarting environments."""
-    parser = argparse.ArgumentParser(prog='dev-ctl prune',
-                                     description='Limpa build cache DinD, imagens órfãs e caches de pacotes sem reiniciar ambientes')
+    """Clean build caches, dangling resources, package caches, /tmp, VS Code caches and agent data safely."""
+    parser = argparse.ArgumentParser(
+        prog='dev-ctl prune',
+        description='Limpa build cache DinD, recursos órfãos, caches de pacotes, /tmp, VS Code e dados de agentes',
+    )
     parser.add_argument('target', nargs='?', default='all', help='Ambiente ou all')
     parser.add_argument('--dind', action='store_true', help='Limpar build cache e imagens órfãs no DinD')
-    parser.add_argument('--caches', action='store_true', help='Limpar caches de uv, pip e npm nos containers ativos')
+    parser.add_argument('--caches', action='store_true', help='Limpar caches de uv, pip, npm e pnpm nos containers ativos e legado agy no host')
+    parser.add_argument('--tmp', action='store_true', help='Limpar arquivos antigos e inativos em /tmp nos containers ativos')
+    parser.add_argument('--tmp-max-age', default='48',
+                        help='Idade mínima em horas para remoção em /tmp (ex.: 48 ou 48h; padrão: 48)')
     parser.add_argument('--host', action='store_true', help='Limpar imagens órfãs no Docker do host')
     parser.add_argument('--all', action='store_true', dest='include_all',
                         help='Remover também imagens nomeadas sem uso e containers parados no DinD (requer confirmação)')
@@ -1344,23 +1841,66 @@ def prune(args):
                         help='Remover containers parados ou criados no DinD (requer confirmação)')
     parser.add_argument('--volumes', action='store_true',
                         help='Remover volumes sem uso no escopo selecionado (requer confirmação)')
+    parser.add_argument('--anonymous-volumes', action='store_true',
+                        help='Remover apenas volumes anônimos (64 hex) sem vínculo no DinD e no host com --host (requer confirmação)')
+    parser.add_argument('--vscode-cache', action='store_true',
+                        help='Limpar extensionsCache e versões antigas em vscode-server/bin mantendo a mais recente e ativas')
+    parser.add_argument('--agent-data', action='store_true',
+                        help='Limpar agy.*.old, releases antigas do Codex e sessões antigas de Claude/Codex (requer confirmação para retenção)')
+    parser.add_argument('--older-than', default=None, metavar='DIAS',
+                        help='Idade mínima em dias para retenção em --agent-data (ex.: 30d ou 30; padrão: 30)')
+    parser.add_argument('--safe-auto', action='store_true',
+                        help='Preset não-destrutivo sem confirmação: DinD (com limite configurado), caches, extensionsCache, agy.*.old e releases antigas do Codex')
     parser.add_argument('--reserved-space', '--keep-storage', dest='reserved_space',
                         help='Espaço mínimo a manter no build cache DinD (ex.: 5GB)')
-    parser.add_argument('--dry-run', action='store_true', help='Exibir comandos sem executá-los')
+    parser.add_argument('--dry-run', action='store_true', help='Exibir comandos e remoções sem executá-los')
     parser.add_argument('-y', '--yes', action='store_true', help='Confirmar ações destrutivas sem prompt')
     opts = parser.parse_args(args)
     settings()
+
     if opts.reserved_space is not None:
         opts.reserved_space = normalize_size(opts.reserved_space, 'Espaço reservado', allow_zero=True)
-    if not (opts.dind or opts.caches or opts.host):
+    tmp_age = normalize_tmp_age(opts.tmp_max_age)
+
+    if opts.older_than is not None:
+        if not opts.agent_data:
+            fail('--older-than só pode ser usado junto com --agent-data.')
+        older_than_days = parse_older_than_days(opts.older_than)
+    else:
+        older_than_days = DEFAULT_AGENT_RETENTION_DAYS
+
+    if opts.safe_auto and (opts.include_all or opts.stopped_containers or opts.volumes or opts.anonymous_volumes):
+        fail('--safe-auto é não-destrutivo e não pode ser combinado com --all, --stopped-containers, --volumes ou --anonymous-volumes.')
+
+    explicit_scope = (
+        opts.dind or opts.caches or opts.tmp or opts.host
+        or opts.vscode_cache or opts.agent_data
+        or opts.anonymous_volumes or opts.safe_auto
+    )
+    if not explicit_scope:
         opts.dind = True
         opts.caches = True
-    elif opts.target != 'all' and not (opts.dind or opts.caches):
+        opts.tmp = True
+    elif opts.target != 'all' and not (
+        opts.dind or opts.caches or opts.tmp or opts.vscode_cache
+        or opts.agent_data or opts.anonymous_volumes or opts.safe_auto
+    ):
         opts.dind = True
         opts.caches = True
+        opts.tmp = True
+    elif not opts.host and not opts.dind and (opts.include_all or opts.stopped_containers or opts.volumes):
+        opts.dind = True
+        opts.caches = True
+        opts.tmp = True
+
+    if opts.safe_auto:
+        opts.dind = True
+        opts.caches = True
+        opts.tmp = True
     targets = env_names() if opts.target == 'all' else [name(opts.target)]
     for env in targets:
         env_config(env)
+
     destructive = []
     if opts.include_all:
         destructive.append('remover TODAS as imagens sem container associado e containers parados (--all)')
@@ -1368,6 +1908,11 @@ def prune(args):
         destructive.append('remover containers parados/criados no DinD (--stopped-containers)')
     if opts.volumes:
         destructive.append('remover volumes sem uso (--volumes)')
+    elif opts.anonymous_volumes:
+        destructive.append('remover volumes anônimos sem vínculo (64 hex) (--anonymous-volumes)')
+    if opts.agent_data:
+        destructive.append(f'remover sessões de Claude/Codex com mais de {older_than_days} dia(s) (--agent-data)')
+
     if destructive and not opts.dry_run and not opts.yes:
         if not sys.stdin.isatty():
             fail('Ação destrutiva sem terminal interativo; revise com --dry-run ou confirme com --yes.')
@@ -1375,29 +1920,39 @@ def prune(args):
         if input('Confirmar limpeza? [s/N] ').strip().lower() != 's':
             print('Cancelado.')
             return
-    if not opts.dry_run and (opts.dind or opts.caches or opts.host):
+    needs_docker = bool(opts.host or ((opts.dind or opts.caches or opts.tmp or opts.anonymous_volumes) and targets))
+    if not opts.dry_run and needs_docker:
         docker_ready()
-    if not targets and not opts.host:
+
+    has_global_work = bool(opts.host or opts.caches or opts.agent_data or opts.safe_auto)
+    if not targets and not has_global_work:
         print('Nenhum ambiente configurado.')
         return
+
     for env in targets:
         cname = container_name(env)
         dind = cname + '-docker'
-        if opts.dind:
+        if opts.dind or opts.anonymous_volumes:
             if not opts.dry_run and not container_is_running(dind):
                 print(f'{env}: daemon DinD parado; ignorado.')
             else:
                 base = ['docker', 'exec', dind, 'docker', '-H', DIND_SOCKET]
-                if opts.stopped_containers or opts.include_all:
-                    run_prune_step(f'{env} DinD containers parados', [*base, 'container', 'prune', '-f'], opts.dry_run)
-                img_flags = ['-af'] if opts.include_all else ['-f']
-                run_prune_step(f'{env} DinD imagens', [*base, 'image', 'prune', *img_flags], opts.dry_run)
-                builder_cmd = [*base, 'builder', 'prune', '-af']
-                if opts.reserved_space:
-                    builder_cmd += ['--reserved-space', opts.reserved_space]
-                run_prune_step(f'{env} DinD build cache', builder_cmd, opts.dry_run)
-                if opts.volumes:
-                    run_prune_step(f'{env} DinD volumes', [*base, 'volume', 'prune', '-f'], opts.dry_run)
+                if opts.dind:
+                    if opts.stopped_containers or opts.include_all:
+                        run_prune_step(f'{env} DinD containers parados', [*base, 'container', 'prune', '-f'], opts.dry_run)
+                    img_flags = ['-af'] if opts.include_all else ['-f']
+                    run_prune_step(f'{env} DinD imagens', [*base, 'image', 'prune', *img_flags], opts.dry_run)
+                    builder_cmd = [*base, 'builder', 'prune', '-af']
+                    reserved = opts.reserved_space
+                    if reserved is None and opts.safe_auto:
+                        reserved = dind_cache_limit(env_config(env))
+                    if reserved:
+                        builder_cmd += ['--reserved-space', reserved]
+                    run_prune_step(f'{env} DinD build cache', builder_cmd, opts.dry_run)
+                    if opts.volumes:
+                        run_prune_step(f'{env} DinD volumes', [*base, 'volume', 'prune', '-f'], opts.dry_run)
+                if opts.anonymous_volumes and not opts.volumes:
+                    prune_anonymous_volumes(f'{env} DinD volumes anônimos', base, opts.dry_run)
         if opts.caches:
             if not opts.dry_run and not container_is_running(cname):
                 print(f'{env}: container parado; ignorando limpeza de caches internos.')
@@ -1406,15 +1961,59 @@ def prune(args):
                 script = (
                     f'command -v uv >/dev/null 2>&1 && {uv_cmd} || true; '
                     'command -v python3 >/dev/null 2>&1 && python3 -m pip cache purge || true; '
-                    'command -v npm >/dev/null 2>&1 && npm cache clean --force || true'
+                    'command -v npm >/dev/null 2>&1 && npm cache clean --force || true; '
+                    'command -v pnpm >/dev/null 2>&1 && pnpm store prune --store-dir /vault/shared/cache/pnpm || true; '
+                    'if [ -e "$HOME/.npm/_cacache" ] && [ ! -L "$HOME/.npm/_cacache" ]; then rm -rf "$HOME/.npm/_cacache"; fi; '
+                    'if [ -e "$HOME/.pnpm-store" ] && [ ! -L "$HOME/.pnpm-store" ]; then rm -rf "$HOME/.pnpm-store"; fi'
                 )
-                run_prune_step(f'{env} caches de pacotes (uv/pip/npm)',
+                run_prune_step(f'{env} caches de pacotes (uv/pip/npm/pnpm)',
                                ['docker', 'exec', cname, 'bash', '-lc', script], opts.dry_run)
+        if opts.tmp:
+            if not opts.dry_run and not container_is_running(cname):
+                print(f'{env}: container parado; ignorando limpeza de /tmp.')
+            else:
+                run_prune_step(f'{env} limpeza de /tmp',
+                               ['docker', 'exec', cname, 'dev-tmp-clean', '--max-age-hours', tmp_age],
+                               opts.dry_run)
+        if opts.vscode_cache or opts.safe_auto:
+            prune_vscode_extensions_cache(env, opts.dry_run)
+        if opts.vscode_cache:
+            prune_vscode_old_bins(env, opts.dry_run)
+
+    if opts.caches and not (opts.agent_data or opts.safe_auto):
+        prune_agy_old_binaries(opts.dry_run)
     if opts.host:
         img_flags = ['-af'] if opts.include_all else ['-f']
         run_prune_step('host Docker imagens', ['docker', 'image', 'prune', *img_flags], opts.dry_run)
         if opts.volumes:
             run_prune_step('host Docker volumes', ['docker', 'volume', 'prune', '-f'], opts.dry_run)
+        elif opts.anonymous_volumes:
+            prune_anonymous_volumes('host Docker volumes anônimos', ['docker'], opts.dry_run)
+
+    if opts.agent_data or opts.safe_auto:
+        prune_agy_old_binaries(opts.dry_run)
+        codex_profiles = target_agent_profiles('codex', opts.target)
+        prune_codex_daemon_releases(codex_profiles, opts.dry_run)
+
+    if opts.agent_data:
+        cutoff_ts = time.time() - (older_than_days * 86400)
+        for profile in target_agent_profiles('claude', opts.target):
+            _prune_session_tree(
+                ROOT / 'vault/claude' / profile / 'projects',
+                cutoff_ts,
+                f'claude ({profile}) sessions',
+                opts.dry_run,
+                only_jsonl=True,
+            )
+        for profile in target_agent_profiles('codex', opts.target):
+            _prune_session_tree(
+                ROOT / 'vault/codex' / profile / 'sessions',
+                cutoff_ts,
+                f'codex ({profile}) sessions',
+                opts.dry_run,
+                only_jsonl=False,
+            )
+
     if opts.dry_run:
         print('Simulação concluída (--dry-run): nenhuma alteração aplicada.')
 
@@ -1433,6 +2032,8 @@ def status(as_json=False):
             print('  ' + ' | '.join(f'{c}:{p}' for c, p in entry['profiles'].items()))
         if not data['environments']:
             print('Nenhum ambiente configurado. Execute ./setup.sh.')
+        import disk_guard
+        disk_guard.maybe_warn_low_disk(_self_module())
 
 
 def main(argv=None):
@@ -1466,7 +2067,14 @@ def main(argv=None):
   mounts [AMBIENTE]                    Listar montagens
   status [--json]                     Descoberta sem alterar arquivos
   disk [AMBIENTE|all] [--json] [--deep]  Inspecionar uso de disco
-  prune [AMBIENTE|all] [opções]       Limpar cache DinD, órfãos e caches de pacotes
+  prune [AMBIENTE|all] [opções]       Limpar cache DinD, órfãos, caches, /tmp, VS Code e agentes
+    prune --safe-auto                 Limpeza segura automática (DinD c/ limite, caches, /tmp, extensionsCache, agy.*.old, releases Codex)
+    prune --tmp [--tmp-max-age 48h]   Limpar arquivos antigos e inativos em /tmp dos containers
+    prune --anonymous-volumes [--host] [--yes]  Remover apenas volumes anônimos (64 hex) sem vínculo
+    prune --vscode-cache              Limpar extensionsCache e versões antigas em vscode-server/bin
+    prune --agent-data [--older-than 30d] [--yes]  Limpar agy.*.old, releases Codex e sessões antigas
+    prune --help                      Todas as opções (--dind, --caches, --tmp, --all, --volumes, --dry-run)
+  autoprune [status|enable|disable|mode <notify|safe|off>|run] [--json]
   profile add CLI PERFIL              Criar perfil (claude|codex|agy|gh)
   profile list                       Listar perfis
   switch AMBIENTE CLI PERFIL          Seleção persistente
@@ -1520,11 +2128,11 @@ def main(argv=None):
     if action in ('up', 'down', 'restart'):
         target = args[0] if args else 'all'
         targets = env_names() if target == 'all' else [name(target)]
-        for env in targets:
+        for idx, env in enumerate(targets):
             env_config(env)
-            if action == 'up': up(env)
+            if action == 'up': up(env, warn_disk=(idx == 0))
             elif action == 'down': compose(env, 'down')
-            else: compose(env, 'down'); up(env)
+            else: compose(env, 'down'); up(env, warn_disk=(idx == 0))
         return
     if action == 'profile':
         if not args or args[0] in ('list', 'ls'):
@@ -1572,6 +2180,10 @@ def main(argv=None):
         import updater
         updater.cmd_autoupdate(args, _self_module())
         return
+    if action == 'autoprune':
+        import disk_guard
+        disk_guard.cmd_autoprune(args, _self_module())
+        return
     if action == 'pkg':
         explicit_env = args.pop(0) if args and args[0] in env_names() else None
         if explicit_env is None and args and args[0] in ('local', 'node', 'python'):
@@ -1610,7 +2222,11 @@ def main(argv=None):
     if action == 'run' and args:
         return exec_container(env, args)
     if action == 'enter':
-        return exec_container(env, ['bash'], interactive=True, workdir=resolve_path(env, args[0] if args else None))
+        import disk_guard
+        disk_guard.maybe_warn_low_disk(_self_module())
+        return exec_container(env, ['bash'], interactive=True,
+                              workdir=resolve_path(env, args[0] if args else None),
+                              warn_disk=False)
     if action == 'code':
         ensure_running(env)
         target = resolve_path(env, args[0] if args else None)

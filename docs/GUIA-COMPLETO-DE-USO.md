@@ -238,14 +238,35 @@ dev-ctl disk --deep                 # Inclui tamanho gravável (/tmp, home) e Do
 dev-ctl disk --json                 # Saída estruturada, sem efeitos colaterais
 
 dev-ctl prune --dry-run             # Mostra as ações sem apagar nada
-dev-ctl prune                       # Limpa build cache, imagens <none> no DinD e caches uv/pip/npm
+dev-ctl prune                       # Limpa build cache, imagens <none> no DinD, caches e /tmp inativo (>48h)
+dev-ctl prune --safe-auto           # Preset não-destrutivo sem confirmação (ideal para automação)
+dev-ctl prune trabalho --tmp --tmp-max-age 24h    # Limpa apenas /tmp inativo e sem FDs abertos
 dev-ctl prune trabalho --reserved-space 5GB
+dev-ctl prune trabalho --vscode-cache             # Limpa extensionsCache e bin/* antigos do VS Code
+dev-ctl prune trabalho --anonymous-volumes --yes  # Remove só volumes anônimos (64 hex) dangling no DinD
+dev-ctl prune --anonymous-volumes --host --yes    # Inclui volumes anônimos (64 hex) dangling no host
+dev-ctl prune --agent-data --older-than 30d --yes # Remove agy.*.old, releases Codex e sessões >30d
 dev-ctl prune trabalho --stopped-containers --yes
 dev-ctl prune trabalho --all --volumes --yes   # Inclui imagens nomeadas sem uso e volumes
 dev-ctl prune --host                # Limpa imagens órfãs no Docker do host (use --volumes com cuidado)
+
+dev-ctl autoprune status            # Estado do monitoramento periódico (padrão: notify)
+dev-ctl autoprune enable            # Grava e ativa dev-envs-autoprune.timer (--user, a cada 6h)
+dev-ctl autoprune mode safe         # Limpeza automática não destrutiva (notify | safe | off)
+dev-ctl autoprune run               # Executa verificação (ou limpeza em safe) imediatamente
 ```
 
-Por segurança, `dev-ctl prune` **não** remove imagens nomeadas sem uso, containers parados nem volumes sem flags explícitas (`--all`, `--stopped-containers`, `--volumes`) e confirmação, e não apaga `/tmp` de containers em execução para não interromper agentes ativos. Quando quiser zerar a camada gravável de um container específico (como `/tmp` ou pacotes `apt` manuais), use `dev-ctl restart AMBIENTE` após encerrar processos ativos ali.
+Detalhes das opções de limpeza segura e retenção:
+
+- `--safe-auto`: preset seguro para automação sem prompt de confirmação. Executa `--dind` (aplicando `docker_build_cache_limit` do ambiente como `--reserved-space`, salvo se `--reserved-space` for informado ou o limite for `"off"`), `--caches`, `--tmp` (inativos acima de `--tmp-max-age`, padrão `48h`), limpeza de `vault/_local/<ambiente>/vscode-server/extensionsCache/*`, remoção de binários órfãos `vault/shared/bin/agy.*.old` e remoção de releases antigas em `vault/codex/*/packages/app-server-daemon/releases/*` (preservando `current` ou a mais recente). Nunca toca volumes nomeados, containers parados ou imagens nomeadas.
+- `--tmp` e `--tmp-max-age` (padrão `48h`; `0`/`off` desativa no boot): executam `dev-tmp-clean` dentro dos containers ativos, removendo apenas entradas antigas em `/tmp` sem descritores abertos em `/proc/*/fd`, `cwd` ou `/proc/net/unix` e protegendo sockets/IPC (`.X11-unix`, `dbus-*`, `ssh-*`, `tmux-*`, `vscode-ipc-*`). Também roda na inicialização do container (`DEV_TMP_CLEAN_AGE_HOURS=72`).
+- `--anonymous-volumes`: remove **apenas** volumes sem vínculo (`dangling=true`) cujo nome tenha exatamente 64 caracteres hexadecimais minúsculos (`^[0-9a-f]{64}$`, volumes anônimos do Docker) no DinD — e também no host quando combinado com `--host`. Volumes nomeados nunca são removidos. Exige confirmação (ou `--yes`/`--dry-run`).
+- `--vscode-cache`: limpa `vault/_local/<ambiente>/vscode-server/extensionsCache/*` e remove diretórios antigos de commit em `vault/_local/<ambiente>/vscode-server/bin/*`, preservando sempre a versão mais recente (por `mtime`) e qualquer versão em uso por um processo ativo `code-server`/`node` quando o container estiver rodando. Não remove `extensions/` nem extensões instaladas.
+- `--agent-data` e `--older-than` (aceita dias como `30d` ou `30`, padrão `30`): remove `vault/shared/bin/agy.*.old` e releases antigas de `vault/codex/*/packages/app-server-daemon/releases/*` (preservando `current` ou a mais recente), além de podar arquivos de sessão mais antigos que `--older-than` dias em `vault/claude/*/projects/` (somente `.jsonl` e pastas de subagentes/sessões vazias) e `vault/codex/*/sessions/` (esta parte de retenção exige confirmação ou `--yes`/`--dry-run`). Credenciais, configurações e dados críticos (`.credentials.json`, `auth.json`, `.claude.json`, `config.toml`, `settings.json`, `hosts.yml`, `.gitconfig`, `skills/` e `memories/`) **nunca** são removidos.
+
+Por segurança, `dev-ctl prune` **não** remove imagens nomeadas sem uso, containers parados, volumes (nomeados ou anônimos) nem históricos de sessões sem flags explícitas (`--all`, `--stopped-containers`, `--volumes`, `--anonymous-volumes`, `--agent-data`) e confirmação, e preserva arquivos em `/tmp` abertos por processos ativos ou recentes. Quando quiser zerar completamente a camada gravável de um container específico (como pacotes `apt` manuais), use `dev-ctl restart AMBIENTE` após encerrar processos ativos ali.
+
+Além disso, `dev-ctl status` (sem `--json`), `enter` e `up` fazem uma checagem rápida somente leitura no sistema de arquivos (`shutil.disk_usage`) e emitem um aviso no `stderr` quando o espaço livre cai abaixo de `disk_warn_free_gb` (padrão `20` GB) ou o uso atinge `disk_warn_used_percent` (padrão `85`%) — ambos configuráveis em `.dev-envs/settings.json`. O modo `autoprune` (`auto_prune_mode`, padrão `notify`) grava o relatório em `vault/_state/disk.json` (excluído de backups privados) usando o lock `vault/_state/prune.lock`; no modo `safe`, executa somente limpezas não destrutivas (`image prune -f`, `builder prune -af --reserved-space` no DinD, caches `uv`/`npm`/`pnpm`, `dev-tmp-clean --max-age-hours 48`, arquivos `agy.*.old` e `extensionsCache`), sem nunca tocar volumes nomeados, containers parados ou workspaces.
 
 ## 9. Atualizar e remover
 

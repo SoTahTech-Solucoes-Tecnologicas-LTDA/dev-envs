@@ -16,6 +16,7 @@ class ContainerScripts(unittest.TestCase):
         self.home = self.base / 'home'; self.home.mkdir()
         self.vault = self.base / 'vault'; self.vault.mkdir()
         self.bin = self.base / 'bin'; self.bin.mkdir()
+        self.tmp_root = self.base / 'tmp'; self.tmp_root.mkdir()
         # The real entrypoint is exercised; only package synchronization is stubbed
         # because dev-pkg deliberately uses production /vault paths.
         (self.bin / 'dev-pkg').write_text('#!/usr/bin/env bash\nexit 0\n')
@@ -25,6 +26,7 @@ class ContainerScripts(unittest.TestCase):
                         CLAUDE_PROFILE='account-a', CODEX_PROFILE='account-a',
                         AGY_PROFILE='account-a', GH_PROFILE='account-a',
                         DEV_AUTO_EXTENSIONS='false', DEV_HOME_LINKS_SCRIPT=str(ROOT / 'docker/home-links.py'),
+                        DEV_TMP_ROOT=str(self.tmp_root),
                         PATH=str(self.bin) + ':' + str(SCRIPTS) + ':' + os.environ['PATH'])
 
     def tearDown(self):
@@ -226,6 +228,191 @@ class ContainerScripts(unittest.TestCase):
         self.assertEqual(out[4], str(self.vault / '_local/sample/cargo'))
         self.assertEqual(out[5], str(self.vault / '_local/sample/rustup'))
         self.assertIn(str(self.vault / '_local/sample/cargo/bin'), out[6].split(':'))
+
+    def test_agent_caches_redirected_to_shared_cache(self):
+        self.start()
+        for sub in ('uv', 'pip', 'npm', 'pnpm', 'ms-playwright'):
+            self.assertTrue((self.vault / 'shared/cache' / sub).is_dir(), sub)
+        self.assertFalse((self.vault / 'shared/cache/mise').exists())
+        self.assertFalse((self.vault / 'shared/cache/go').exists())
+
+        command = (
+            'source "$1"; '
+            'printf "%s\\n%s\\n%s\\n%s\\n%s\\n%s" '
+            '"$PLAYWRIGHT_BROWSERS_PATH" "$npm_config_store_dir" "$PNPM_STORE_DIR" '
+            '"$PNPM_HOME" "$MISE_CACHE_DIR" "$GOMODCACHE"'
+        )
+        out = subprocess.check_output(
+            ['bash', '-c', command, '_', str(SCRIPTS / 'dev-bashrc.sh')],
+            env=self.env, text=True,
+        ).splitlines()
+        self.assertEqual(out[0], str(self.vault / 'shared/cache/ms-playwright'))
+        self.assertEqual(out[1], str(self.vault / 'shared/cache/pnpm'))
+        self.assertEqual(out[2], str(self.vault / 'shared/cache/pnpm'))
+        self.assertEqual(out[3], str(self.vault / '_local/sample/pnpm'))
+        self.assertEqual(out[4], str(self.vault / 'shared/cache/mise'))
+        self.assertEqual(out[5], str(self.vault / 'shared/cache/go/mod'))
+
+        dockerfile = (ROOT / 'docker/Dockerfile').read_text()
+        for expected in (
+            'COPY container-scripts/dev-tmp-clean /usr/local/bin/dev-tmp-clean',
+            'ENV PLAYWRIGHT_BROWSERS_PATH=/vault/shared/cache/ms-playwright',
+            'ENV npm_config_store_dir=/vault/shared/cache/pnpm',
+            'ENV MISE_CACHE_DIR=/vault/shared/cache/mise',
+            'ENV GOMODCACHE=/vault/shared/cache/go/mod',
+        ):
+            self.assertIn(expected, dockerfile)
+
+    def test_dev_tmp_clean_removes_only_expired_inactive_entries_and_protects_sockets(self):
+        import time
+
+        now = time.time()
+        old_ts = now - 60 * 3600
+        recent_ts = now - 2 * 3600
+
+        tmp_root = self.base / 'clean-tmp'
+        proc_root = self.base / 'mock-proc'
+        outside = self.base / 'outside'
+        tmp_root.mkdir()
+        proc_root.mkdir()
+        outside.mkdir()
+        (outside / 'secret.txt').write_text('KEEP_ME')
+        os.utime(outside / 'secret.txt', (old_ts, old_ts))
+        os.utime(outside, (old_ts, old_ts))
+
+        expired_file = tmp_root / 'expired-file.log'
+        expired_file.write_text('stale')
+        os.utime(expired_file, (old_ts, old_ts))
+
+        expired_dir = tmp_root / 'expired-dir'
+        (expired_dir / 'nested').mkdir(parents=True)
+        (expired_dir / 'nested/old.txt').write_text('old')
+        ro_dir = expired_dir / 'ro-sub'
+        ro_dir.mkdir()
+        ro_file = ro_dir / 'ro.txt'
+        ro_file.write_text('readonly')
+        ro_file.chmod(0o444)
+        os.utime(ro_file, (old_ts, old_ts))
+        ro_dir.chmod(0o555)
+        for p in (expired_dir / 'nested/old.txt', expired_dir / 'nested', ro_dir, expired_dir):
+            os.utime(p, (old_ts, old_ts))
+
+        recent_file = tmp_root / 'recent-file.log'
+        recent_file.write_text('fresh')
+        os.utime(recent_file, (recent_ts, recent_ts))
+
+        old_dir_recent_child = tmp_root / 'old-dir-recent-child'
+        old_dir_recent_child.mkdir()
+        (old_dir_recent_child / 'fresh.txt').write_text('active')
+        os.utime(old_dir_recent_child / 'fresh.txt', (recent_ts, recent_ts))
+        os.utime(old_dir_recent_child, (old_ts, old_ts))
+
+        open_fd_dir = tmp_root / 'open-fd-dir'
+        open_fd_dir.mkdir()
+        open_fd_file = open_fd_dir / 'data.bin'
+        open_fd_file.write_text('open')
+        os.utime(open_fd_file, (old_ts, old_ts))
+        os.utime(open_fd_dir, (old_ts, old_ts))
+
+        open_cwd_dir = tmp_root / 'open-cwd-dir'
+        (open_cwd_dir / 'work').mkdir(parents=True)
+        os.utime(open_cwd_dir / 'work', (old_ts, old_ts))
+        os.utime(open_cwd_dir, (old_ts, old_ts))
+
+        (proc_root / '1001/fd').mkdir(parents=True)
+        (proc_root / '1001/fd/3').symlink_to(open_fd_file)
+        (proc_root / '1002/fd').mkdir(parents=True)
+        (proc_root / '1002/cwd').symlink_to(open_cwd_dir / 'work')
+        (proc_root / '1003').mkdir(parents=True)
+        (proc_root / '1003/cwd').symlink_to(tmp_root)
+
+        dir_with_symlink = tmp_root / 'expired-dir-with-symlink'
+        dir_with_symlink.mkdir()
+        (dir_with_symlink / 'link').symlink_to(outside)
+        os.utime(dir_with_symlink / 'link', (old_ts, old_ts), follow_symlinks=False)
+        os.utime(dir_with_symlink, (old_ts, old_ts))
+
+        top_symlink = tmp_root / 'top-symlink'
+        top_symlink.symlink_to(outside)
+        os.utime(top_symlink, (old_ts, old_ts), follow_symlinks=False)
+
+        protected_names = (
+            '.X11-unix', '.ICE-unix', '.Test-unix', '.font-unix',
+            'dbus-session', 'ssh-agent-1', 'tmux-1000', 'pulse-runtime',
+            'vscode-ipc-1.sock', 'vscode-git-1.sock', 'vscode-ssh-auth-1.sock',
+        )
+        for pname in protected_names:
+            p = tmp_root / pname
+            if pname.endswith('.sock'):
+                p.write_text('ipc')
+            else:
+                p.mkdir()
+            os.utime(p, (old_ts, old_ts))
+
+        try:
+            dry = self.run_script(
+                SCRIPTS / 'dev-tmp-clean',
+                '--root', str(tmp_root),
+                '--proc-root', str(proc_root),
+                '--max-age-hours', '48',
+                '--dry-run',
+            )
+            self.assertIn(str(expired_file), dry)
+            self.assertIn(str(expired_dir), dry)
+            self.assertIn(str(dir_with_symlink), dry)
+            self.assertTrue(expired_file.exists())
+            self.assertTrue(expired_dir.exists())
+
+            for disabled in ('0', 'off'):
+                self.run_script(
+                    SCRIPTS / 'dev-tmp-clean',
+                    '--root', str(tmp_root),
+                    '--proc-root', str(proc_root),
+                    '--max-age-hours', disabled,
+                )
+                self.assertTrue(expired_file.exists())
+
+            self.run_script(
+                SCRIPTS / 'dev-tmp-clean',
+                '--root', str(tmp_root),
+                '--proc-root', str(proc_root),
+                '--max-age-hours', '48',
+            )
+
+            self.assertFalse(expired_file.exists())
+            self.assertFalse(expired_dir.exists())
+            self.assertFalse(dir_with_symlink.exists())
+
+            self.assertTrue(recent_file.exists())
+            self.assertTrue((old_dir_recent_child / 'fresh.txt').exists())
+            self.assertTrue(open_fd_file.exists())
+            self.assertTrue((open_cwd_dir / 'work').exists())
+            self.assertEqual((outside / 'secret.txt').read_text(), 'KEEP_ME')
+            self.assertTrue(top_symlink.is_symlink())
+            for pname in protected_names:
+                self.assertTrue((tmp_root / pname).exists(), pname)
+
+            # Verify entrypoint cleans isolated DEV_TMP_ROOT when enabled, and skips when off
+            ep_expired = self.tmp_root / 'entrypoint-old.tmp'
+            ep_recent = self.tmp_root / 'entrypoint-new.tmp'
+            ep_expired.write_text('old')
+            ep_recent.write_text('new')
+            os.utime(ep_expired, (now - 100 * 3600, now - 100 * 3600))
+            os.utime(ep_recent, (recent_ts, recent_ts))
+
+            self.env['DEV_TMP_CLEAN_AGE_HOURS'] = 'off'
+            self.start()
+            self.assertTrue(ep_expired.exists())
+
+            self.env['DEV_TMP_CLEAN_AGE_HOURS'] = '72'
+            self.start()
+            self.assertFalse(ep_expired.exists())
+            self.assertTrue(ep_recent.exists())
+        finally:
+            if ro_dir.exists():
+                ro_dir.chmod(0o755)
+            if ro_file.exists():
+                ro_file.chmod(0o644)
 
 
 if __name__ == '__main__':

@@ -102,6 +102,7 @@ COPY container-scripts/cli-update /usr/local/bin/cli-update
 COPY container-scripts/dev-update /usr/local/bin/dev-update
 COPY container-scripts/dev-extensions /usr/local/bin/dev-extensions
 COPY container-scripts/dev-pkg /usr/local/bin/dev-pkg
+COPY container-scripts/dev-tmp-clean /usr/local/bin/dev-tmp-clean
 COPY container-scripts/dev-bashrc.sh /etc/profile.d/dev-bashrc.sh
 COPY home-links.py /usr/local/lib/dev-envs/home-links.py
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
@@ -116,6 +117,7 @@ RUN chmod +x \
     /usr/local/bin/dev-update \
     /usr/local/bin/dev-extensions \
     /usr/local/bin/dev-pkg \
+    /usr/local/bin/dev-tmp-clean \
     /usr/local/bin/entrypoint.sh \
     /etc/profile.d/dev-bashrc.sh \
     && echo '\n# Carrega utilitários de múltiplos CLIs (use-cli, prompt, variáveis)\nif [ -f /etc/profile.d/dev-bashrc.sh ]; then source /etc/profile.d/dev-bashrc.sh; fi' >> /etc/bash.bashrc \
@@ -135,6 +137,11 @@ ENV UV_CACHE_DIR=/vault/shared/cache/uv
 ENV UV_LINK_MODE=copy
 ENV PIP_CACHE_DIR=/vault/shared/cache/pip
 ENV NPM_CONFIG_CACHE=/vault/shared/cache/npm
+ENV npm_config_store_dir=/vault/shared/cache/pnpm
+ENV PNPM_STORE_DIR=/vault/shared/cache/pnpm
+ENV PLAYWRIGHT_BROWSERS_PATH=/vault/shared/cache/ms-playwright
+ENV MISE_CACHE_DIR=/vault/shared/cache/mise
+ENV GOMODCACHE=/vault/shared/cache/go/mod
 
 USER vscode
 WORKDIR /workspace
