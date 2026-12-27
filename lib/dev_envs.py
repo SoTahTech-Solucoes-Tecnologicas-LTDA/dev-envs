@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """dev-envs host controller. Standard library only; configuration is data."""
 import argparse
+import concurrent.futures
 import csv
 import io
 import datetime as dt
@@ -30,6 +31,7 @@ AUTO_UPDATE_MODES = ('auto', 'notify', 'off')
 DEFAULT_AUTO_UPDATE_MODE = 'auto'
 PROFILE_KEYS = {cli: cli.upper() + '_PROFILE' for cli in CLIS}
 HOST_ALIAS_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
+ANON_VOLUME_RE = re.compile(r'^[0-9a-f]{64}$')
 DEFAULT_DIND_CACHE_LIMIT = '10GB'
 DIND_SOCKET = 'unix:///run/dev-docker/docker.sock'
 SIZE_RE = re.compile(r'^([1-9]\d*)(B|KB|MB|GB|TB|KIB|MIB|GIB|TIB)$', re.IGNORECASE)
@@ -1125,11 +1127,14 @@ def format_bytes(num_bytes):
         value /= 1000
 
 
-def dir_size(path):
-    """Return actual disk usage in bytes under path without following symlinks."""
-    root = Path(path)
-    if not root.exists() or root.is_symlink():
-        return 0
+def _dir_size_python(root):
+    """Walk directory tree with os.scandir, counting physical disk blocks without following symlinks."""
+    if root.is_file():
+        try:
+            st = root.stat(follow_symlinks=False)
+            return st.st_blocks * 512 if hasattr(st, 'st_blocks') else st.st_size
+        except OSError:
+            return 0
     total = 0
     seen_inodes = set()
     stack = [root]
@@ -1158,6 +1163,62 @@ def dir_size(path):
     return total
 
 
+def dir_size(path):
+    """Return actual disk usage in bytes under path without following symlinks."""
+    root = Path(path)
+    if root.is_symlink() or not root.exists():
+        return 0
+    if sys.platform.startswith('linux'):
+        du_bin = shutil.which('du')
+        if du_bin:
+            try:
+                result = subprocess.run(
+                    [du_bin, '-B1', '-s', '--', str(root)],
+                    capture_output=True, text=True,
+                )
+                if result.returncode == 0:
+                    head = result.stdout.split(None, 1)
+                    if head and head[0].isdigit():
+                        return int(head[0])
+            except (OSError, subprocess.SubprocessError):
+                pass
+    return _dir_size_python(root)
+
+
+def _non_symlink_subdirs(directory):
+    """Return sorted non-symlink subdirectories under directory."""
+    if directory.is_symlink() or not directory.is_dir():
+        return []
+    try:
+        return sorted(p for p in directory.iterdir() if not p.is_symlink() and p.is_dir())
+    except OSError:
+        return []
+
+
+def _classify_dangling_volumes(output):
+    """Classify `docker volume ls -q -f dangling=true` lines into (total, anonymous, named)."""
+    volumes = [line.strip() for line in output.splitlines() if line.strip()]
+    anonymous = sum(1 for vol in volumes if ANON_VOLUME_RE.fullmatch(vol))
+    return len(volumes), anonymous, len(volumes) - anonymous
+
+
+def _parse_du_top(output, exclude_paths=(), limit=5):
+    """Parse `du -skx` output into top entries sorted descending by byte size."""
+    excluded = set(exclude_paths)
+    items = []
+    for line in output.splitlines():
+        parts = line.rstrip('\r\n').split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        kb = int(parts[0])
+        entry_path = parts[1]
+        if kb <= 0 or not entry_path or entry_path in excluded:
+            continue
+        items.append({'path': entry_path, 'bytes': kb * 1024})
+    items.sort(key=lambda item: (-item['bytes'], item['path']))
+    return items[:limit]
+
+
 def parse_docker_df(output):
     """Parse line-delimited JSON objects emitted by `docker system df --format '{{json .}}'`."""
     items = []
@@ -1180,51 +1241,121 @@ def dind_disk_report(env):
     """Collect read-only Docker disk usage inside an environment's DinD daemon."""
     dind = container_name(env) + '-docker'
     if not container_is_running(dind):
-        return {'running': False, 'df': [], 'stopped_containers': [], 'dangling_images': 0}
+        return {
+            'running': False,
+            'df': [],
+            'stopped_containers': [],
+            'dangling_images': 0,
+            'dangling_volumes': 0,
+            'anonymous_dangling_volumes': 0,
+            'named_dangling_volumes': 0,
+        }
     base = ['docker', 'exec', dind, 'docker', '-H', DIND_SOCKET]
-    rc, df_out, _ = capture_optional([*base, 'system', 'df', '--format', '{{json .}}'])
-    _, stopped_out, _ = capture_optional(
-        [*base, 'ps', '-a', '--filter', 'status=created', '--filter', 'status=exited', '--format', '{{.Names}}'])
-    _, dangling_out, _ = capture_optional([*base, 'image', 'ls', '-f', 'dangling=true', '-q'])
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        fut_df = pool.submit(capture_optional, [*base, 'system', 'df', '--format', '{{json .}}'])
+        fut_stopped = pool.submit(
+            capture_optional,
+            [*base, 'ps', '-a', '--filter', 'status=created', '--filter', 'status=exited', '--format', '{{.Names}}'],
+        )
+        fut_img = pool.submit(capture_optional, [*base, 'image', 'ls', '-f', 'dangling=true', '-q'])
+        fut_vol = pool.submit(capture_optional, [*base, 'volume', 'ls', '-q', '-f', 'dangling=true'])
+        rc, df_out, _ = fut_df.result()
+        _, stopped_out, _ = fut_stopped.result()
+        _, dangling_out, _ = fut_img.result()
+        rc_vol, vol_out, _ = fut_vol.result()
     stopped = [line for line in stopped_out.splitlines() if line.strip()]
     dangling = [line for line in dangling_out.splitlines() if line.strip()]
+    if rc_vol == 0:
+        dangling_vols, anon_vols, named_vols = _classify_dangling_volumes(vol_out)
+    else:
+        dangling_vols = anon_vols = named_vols = 0
     return {
         'running': rc == 0,
         'df': parse_docker_df(df_out) if rc == 0 else [],
         'stopped_containers': stopped,
         'dangling_images': len(dangling),
+        'dangling_volumes': dangling_vols,
+        'anonymous_dangling_volumes': anon_vols,
+        'named_dangling_volumes': named_vols,
     }
 
 
 def container_deep_report(env):
-    """Collect writable-layer and internal directory usage for a running dev container."""
+    """Collect writable-layer, internal directory usage and top /tmp/cache entries for a running container."""
     cname = container_name(env)
     if not container_is_running(cname):
         return None
-    rc_sz, size_out, _ = capture_optional(
-        ['docker', 'ps', '-a', '--filter', f'name=^/{cname}$', '--size', '--format', '{{.Size}}'])
-    _, du_out, _ = capture_optional(['docker', 'exec', cname, 'sh', '-c', 'du -skx /tmp "$HOME" 2>/dev/null || true'])
+    tmp_cmd = (
+        '[ -d /tmp ] && [ ! -L /tmp ] && '
+        'du -akx -d 1 /tmp 2>/dev/null | awk -F "\\t" \'$2 != "/tmp"\' | sort -rn | head -n 5 || true'
+    )
+    cache_cmd = (
+        '{ '
+        'if [ -d "$HOME/.cache" ] && [ ! -L "$HOME/.cache" ]; then '
+        'du -akx -d 1 "$HOME/.cache" 2>/dev/null | awk -F "\\t" -v p="$HOME/.cache" \'$2 != p\' | sort -rn | head -n 5; '
+        'fi; '
+        'for d in "$HOME/.npm" "$HOME/.pnpm-store"; do '
+        'if [ -d "$d" ] && [ ! -L "$d" ]; then du -skx "$d" 2>/dev/null; fi; '
+        'done; '
+        '} | sort -rn | head -n 5 || true'
+    )
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        fut_sz = pool.submit(
+            capture_optional,
+            ['docker', 'ps', '-a', '--filter', f'name=^/{cname}$', '--size', '--format', '{{.Size}}'],
+        )
+        fut_paths = pool.submit(
+            capture_optional,
+            ['docker', 'exec', cname, 'sh', '-c', 'du -skx /tmp "$HOME" 2>/dev/null || true'],
+        )
+        fut_tmp = pool.submit(
+            capture_optional,
+            ['docker', 'exec', cname, 'sh', '-c', tmp_cmd],
+        )
+        fut_cache = pool.submit(
+            capture_optional,
+            ['docker', 'exec', cname, 'sh', '-c', cache_cmd],
+        )
+        rc_sz, size_out, _ = fut_sz.result()
+        _, du_out, _ = fut_paths.result()
+        _, top_tmp_out, _ = fut_tmp.result()
+        _, top_cache_out, _ = fut_cache.result()
     paths = {}
     for line in du_out.splitlines():
-        parts = line.split(None, 1)
+        parts = line.rstrip('\r\n').split(None, 1)
         if len(parts) == 2 and parts[0].isdigit():
             paths[parts[1]] = int(parts[0]) * 1024
+    excluded_cache = {f'{p}/.cache' for p in paths if p != '/tmp'}
     return {
         'docker_size': size_out if rc_sz == 0 and size_out else None,
         'paths_bytes': paths,
+        'top_tmp': _parse_du_top(top_tmp_out, exclude_paths={'/tmp'}, limit=5),
+        'top_cache': _parse_du_top(top_cache_out, exclude_paths=excluded_cache, limit=5),
     }
 
 
 def host_docker_report(deep=False):
     """Collect host Docker summary without mutating state."""
-    rc_vol, vol_out, _ = capture_optional(['docker', 'volume', 'ls', '-q', '-f', 'dangling=true'])
-    dangling_volumes = len([line for line in vol_out.splitlines() if line.strip()]) if rc_vol == 0 else None
-    df_items = []
     if deep:
-        rc_df, df_out, _ = capture_optional(['docker', 'system', 'df', '--format', '{{json .}}'])
-        if rc_df == 0:
-            df_items = parse_docker_df(df_out)
-    return {'dangling_volumes': dangling_volumes, 'df': df_items}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            fut_vol = pool.submit(capture_optional, ['docker', 'volume', 'ls', '-q', '-f', 'dangling=true'])
+            fut_df = pool.submit(capture_optional, ['docker', 'system', 'df', '--format', '{{json .}}'])
+            rc_vol, vol_out, _ = fut_vol.result()
+            rc_df, df_out, _ = fut_df.result()
+    else:
+        rc_vol, vol_out, _ = capture_optional(['docker', 'volume', 'ls', '-q', '-f', 'dangling=true'])
+        rc_df, df_out = 1, ''
+    if rc_vol == 0:
+        dangling_volumes, anon_volumes, named_volumes = _classify_dangling_volumes(vol_out)
+    else:
+        dangling_volumes = anon_volumes = named_volumes = None
+    df_items = parse_docker_df(df_out) if deep and rc_df == 0 else []
+    return {
+        'dangling_volumes': dangling_volumes,
+        'anonymous_dangling_volumes': anon_volumes,
+        'named_dangling_volumes': named_volumes,
+        'df': df_items,
+    }
 
 
 def disk(args):
@@ -1234,48 +1365,87 @@ def disk(args):
     parser.add_argument('target', nargs='?', default='all', help='Ambiente ou all')
     parser.add_argument('--json', action='store_true', dest='as_json', help='Saída estruturada em JSON')
     parser.add_argument('--deep', action='store_true',
-                        help='Incluir camada gravável dos containers e resumo completo do Docker no host')
+                        help='Incluir camada gravável dos containers, breakdowns do cofre e Docker do host')
     opts = parser.parse_args(args)
     settings()
-    targets = env_names() if opts.target == 'all' else [name(opts.target)]
-    for env in targets:
-        env_config(env)
+    all_envs = env_names()
+    targets = all_envs if opts.target == 'all' else [name(opts.target)]
+    cfgs = {env: env_config(env) for env in targets}
     usage = shutil.disk_usage(ROOT)
     vault_root = ROOT / 'vault'
-    report = {
-        'root': str(ROOT),
-        'host_disk': {
-            'total_bytes': usage.total,
-            'used_bytes': usage.used,
-            'free_bytes': usage.free,
-            'used_percent': round(usage.used * 100 / usage.total, 1) if usage.total else 0.0,
-        },
-        'vault': {
-            'total_bytes': dir_size(vault_root),
-            'shared_bytes': dir_size(vault_root / 'shared'),
-            'shared_cache_bytes': dir_size(vault_root / 'shared/cache'),
-            'shared_extensions_bytes': dir_size(vault_root / 'shared/vscode-extensions'),
-            'local_bytes': dir_size(vault_root / '_local'),
-            'profiles_bytes': {cli: dir_size(vault_root / cli) for cli in CLIS},
-        },
-        'host_docker': host_docker_report(deep=opts.deep),
-        'environments': [],
-    }
-    for env in targets:
-        cfg = env_config(env)
-        entry = {
-            'name': env,
-            'container': container_name(env),
-            'running': running(env),
-            'dind_cache_limit': dind_cache_limit(cfg) or 'off',
-            'workspace_bytes': dir_size(ROOT / 'workspaces' / env),
-            'local_bytes': dir_size(vault_root / '_local' / env),
-            'history_bytes': dir_size(vault_root / '_history' / env),
-            'dind': dind_disk_report(env),
+    max_workers = min(16, max(4, (os.cpu_count() or 4) * 2))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        vault_futures = {
+            'total_bytes': pool.submit(dir_size, vault_root),
+            'shared_bytes': pool.submit(dir_size, vault_root / 'shared'),
+            'shared_cache_bytes': pool.submit(dir_size, vault_root / 'shared/cache'),
+            'shared_extensions_bytes': pool.submit(dir_size, vault_root / 'shared/vscode-extensions'),
+            'local_bytes': pool.submit(dir_size, vault_root / '_local'),
         }
+        profile_futures = {cli: pool.submit(dir_size, vault_root / cli) for cli in CLIS}
+        shared_cache_futures = {}
+        vscode_server_futures = {}
+        claude_projects_futures = {}
+        codex_packages_futures = {}
         if opts.deep:
-            entry['container_layers'] = container_deep_report(env)
-        report['environments'].append(entry)
+            for sub in _non_symlink_subdirs(vault_root / 'shared/cache'):
+                shared_cache_futures[sub.name] = pool.submit(dir_size, sub)
+            local_envs = sorted(set(all_envs) | {p.name for p in _non_symlink_subdirs(vault_root / '_local')})
+            for env_name in local_envs:
+                vscode_server_futures[env_name] = pool.submit(dir_size, vault_root / '_local' / env_name / 'vscode-server')
+            for prof in _non_symlink_subdirs(vault_root / 'claude'):
+                claude_projects_futures[prof.name] = pool.submit(dir_size, prof / 'projects')
+            for prof in _non_symlink_subdirs(vault_root / 'codex'):
+                codex_packages_futures[prof.name] = pool.submit(dir_size, prof / 'packages')
+        host_docker_fut = pool.submit(host_docker_report, opts.deep)
+        env_futures = {}
+        for env in targets:
+            env_futures[env] = {
+                'running': pool.submit(running, env),
+                'workspace_bytes': pool.submit(dir_size, ROOT / 'workspaces' / env),
+                'local_bytes': pool.submit(dir_size, vault_root / '_local' / env),
+                'history_bytes': pool.submit(dir_size, vault_root / '_history' / env),
+                'dind': pool.submit(dind_disk_report, env),
+                'container_layers': pool.submit(container_deep_report, env) if opts.deep else None,
+            }
+
+        vault_report = {k: fut.result() for k, fut in vault_futures.items()}
+        vault_report['profiles_bytes'] = {cli: fut.result() for cli, fut in profile_futures.items()}
+        if opts.deep:
+            vault_report['shared_cache_breakdown'] = {k: fut.result() for k, fut in shared_cache_futures.items()}
+            vault_report['vscode_server_bytes'] = {k: fut.result() for k, fut in vscode_server_futures.items()}
+            vault_report['claude_projects_bytes'] = {k: fut.result() for k, fut in claude_projects_futures.items()}
+            vault_report['codex_packages_bytes'] = {k: fut.result() for k, fut in codex_packages_futures.items()}
+
+        environments = []
+        for env in targets:
+            futs = env_futures[env]
+            entry = {
+                'name': env,
+                'container': container_name(env),
+                'running': futs['running'].result(),
+                'dind_cache_limit': dind_cache_limit(cfgs[env]) or 'off',
+                'workspace_bytes': futs['workspace_bytes'].result(),
+                'local_bytes': futs['local_bytes'].result(),
+                'history_bytes': futs['history_bytes'].result(),
+                'dind': futs['dind'].result(),
+            }
+            if opts.deep:
+                entry['container_layers'] = futs['container_layers'].result()
+            environments.append(entry)
+
+        report = {
+            'root': str(ROOT),
+            'host_disk': {
+                'total_bytes': usage.total,
+                'used_bytes': usage.used,
+                'free_bytes': usage.free,
+                'used_percent': round(usage.used * 100 / usage.total, 1) if usage.total else 0.0,
+            },
+            'vault': vault_report,
+            'host_docker': host_docker_fut.result(),
+            'environments': environments,
+        }
     if opts.as_json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return
@@ -1288,9 +1458,29 @@ def disk(args):
           f"extensões: {format_bytes(v['shared_extensions_bytes'])}, _local: {format_bytes(v['local_bytes'])}]")
     prof_summary = ', '.join(f'{cli}: {format_bytes(sz)}' for cli, sz in v['profiles_bytes'].items())
     print(f"  Perfis: {prof_summary}")
+    if opts.deep:
+        if v.get('shared_cache_breakdown'):
+            cache_summary = ', '.join(
+                f'{k}: {format_bytes(sz)}'
+                for k, sz in sorted(v['shared_cache_breakdown'].items(), key=lambda kv: (-kv[1], kv[0]))
+            )
+            print(f"  Shared cache: {cache_summary}")
+        if v.get('vscode_server_bytes'):
+            vsc_summary = ', '.join(f'{e}: {format_bytes(sz)}' for e, sz in v['vscode_server_bytes'].items())
+            print(f"  VS Code Server (_local): {vsc_summary}")
+        if v.get('claude_projects_bytes'):
+            cp_summary = ', '.join(f'{p}: {format_bytes(sz)}' for p, sz in v['claude_projects_bytes'].items())
+            print(f"  Claude projects: {cp_summary}")
+        if v.get('codex_packages_bytes'):
+            cx_summary = ', '.join(f'{p}: {format_bytes(sz)}' for p, sz in v['codex_packages_bytes'].items())
+            print(f"  Codex packages: {cx_summary}")
     hdock = report['host_docker']
     if hdock['dangling_volumes'] is not None:
-        print(f"Docker do host: {hdock['dangling_volumes']} volume(s) sem vínculo")
+        if hdock['dangling_volumes']:
+            print(f"Docker do host: {hdock['dangling_volumes']} volume(s) sem vínculo "
+                  f"({hdock['anonymous_dangling_volumes']} anônimo(s), {hdock['named_dangling_volumes']} nomeado(s))")
+        else:
+            print(f"Docker do host: {hdock['dangling_volumes']} volume(s) sem vínculo")
     for row in hdock['df']:
         print(f"  {row['type']}: {row['size']} (total={row['total_count']}, ativos={row['active']}, liberável={row['reclaimable']})")
     if not report['environments']:
@@ -1309,6 +1499,9 @@ def disk(args):
                       f"({', '.join(dind['stopped_containers'][:5])}); podem reter imagens e cache.")
             if dind['dangling_images']:
                 print(f"  Aviso: {dind['dangling_images']} imagem(ns) <none> no DinD.")
+            if dind.get('dangling_volumes'):
+                print(f"  Aviso DinD: {dind['dangling_volumes']} volume(s) sem vínculo "
+                      f"({dind['anonymous_dangling_volumes']} anônimo(s), {dind['named_dangling_volumes']} nomeado(s)).")
         else:
             print('  DinD: daemon parado/indisponível')
         clayers = env_item.get('container_layers')
@@ -1318,6 +1511,12 @@ def disk(args):
             if clayers['paths_bytes']:
                 parts = ', '.join(f'{p}: {format_bytes(sz)}' for p, sz in clayers['paths_bytes'].items())
                 print(f"  Pastas internas: {parts}")
+            if clayers.get('top_tmp'):
+                parts = ', '.join(f"{item['path']}: {format_bytes(item['bytes'])}" for item in clayers['top_tmp'])
+                print(f"  Top /tmp: {parts}")
+            if clayers.get('top_cache'):
+                parts = ', '.join(f"{item['path']}: {format_bytes(item['bytes'])}" for item in clayers['top_cache'])
+                print(f"  Top caches HOME: {parts}")
     if not opts.deep:
         print('\nDica: use --deep para inspecionar a camada gravável (/tmp e home) dos containers e o Docker do host.')
 
