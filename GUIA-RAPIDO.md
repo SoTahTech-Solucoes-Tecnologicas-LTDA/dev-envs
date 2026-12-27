@@ -77,6 +77,8 @@ dev-ctl prune trabalho             # Limpa build cache, imagens <none> e caches 
 dev-ctl prune trabalho --vscode-cache             # Limpa extensionsCache e bins antigos do VS Code Server
 dev-ctl prune --anonymous-volumes --host --yes    # Remove apenas volumes anônimos (64 hex) sem vínculo
 dev-ctl prune --agent-data --older-than 30d --yes # Remove agy.*.old, releases Codex e sessões >30 dias
+dev-ctl autoprune status           # Alertas de disco e timer systemd (--user) a cada 6h
+dev-ctl autoprune mode safe        # Ativa limpeza não destrutiva automática (ou notify / off)
 
 # Parar e voltar depois: dados preservados.
 dev-ctl down all
