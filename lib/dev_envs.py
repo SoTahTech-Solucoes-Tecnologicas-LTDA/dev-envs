@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import types
 from urllib.parse import quote
 
@@ -36,6 +37,12 @@ DEFAULT_DIND_CACHE_LIMIT = '10GB'
 DIND_SOCKET = 'unix:///run/dev-docker/docker.sock'
 SIZE_RE = re.compile(r'^([1-9]\d*)(B|KB|MB|GB|TB|KIB|MIB|GIB|TIB)$', re.IGNORECASE)
 SIZE_ZERO_RE = re.compile(r'^0(?:B|KB|MB|GB|TB|KIB|MIB|GIB|TIB)?$', re.IGNORECASE)
+DAYS_SPEC_RE = re.compile(r'^([1-9]\d*)d?$', re.IGNORECASE)
+DEFAULT_AGENT_RETENTION_DAYS = 30
+PROTECTED_AGENT_NAMES = frozenset({
+    '.credentials.json', 'auth.json', '.claude.json', 'config.toml',
+    'settings.json', 'hosts.yml', '.gitconfig', 'skills', 'memories',
+})
 SIZE_UNIT_MAP = {
     'b': 'B', 'kb': 'KB', 'mb': 'MB', 'gb': 'GB', 'tb': 'TB',
     'kib': 'KiB', 'mib': 'MiB', 'gib': 'GiB', 'tib': 'TiB',
@@ -1534,21 +1541,6 @@ def normalize_tmp_age(value, label='Idade máxima de /tmp'):
     return match.group(1)
 
 
-def prune_legacy_agy_files(dry_run):
-    """Remove legacy vault/shared/bin/agy.*.old backup files on the host."""
-    bin_dir = ROOT / 'vault/shared/bin'
-    if not bin_dir.is_dir():
-        return
-    for old_file in sorted(bin_dir.glob('agy.*.old')):
-        if old_file.is_symlink() or not old_file.is_file():
-            continue
-        if dry_run:
-            print(f'[dry-run] remover legado agy: {old_file}')
-        else:
-            print(f'-> remover legado agy: {old_file}')
-            old_file.unlink(missing_ok=True)
-
-
 def run_prune_step(label, cmd, dry_run):
     """Execute or preview a single cleanup command."""
     if dry_run:
@@ -1558,10 +1550,256 @@ def run_prune_step(label, cmd, dry_run):
     execute(cmd)
 
 
+def parse_older_than_days(value):
+    """Parse a positive day retention specification such as '30d' or '30'."""
+    if isinstance(value, bool):
+        fail('Prazo inválido em --older-than: informe dias positivos (ex.: 30 ou 30d).')
+    text = str(value).strip()
+    match = DAYS_SPEC_RE.fullmatch(text)
+    if not match:
+        fail('Prazo inválido em --older-than: informe um inteiro positivo de dias (ex.: 30 ou 30d).')
+    return int(match.group(1))
+
+
+def _remove_fs_entry(path, label, dry_run):
+    """Remove a file, symlink, or directory without following symlinks."""
+    if dry_run:
+        print(f'[dry-run] {label}: remover {path}')
+        return
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def prune_anonymous_volumes(label, base_cmd, dry_run):
+    """Remove only dangling Docker volumes matching ^[0-9a-f]{64}$ (never named volumes)."""
+    rc, out, err = capture_optional([*base_cmd, 'volume', 'ls', '-q', '-f', 'dangling=true'])
+    if rc != 0:
+        if dry_run:
+            print(f'[dry-run] {label}: removeria volumes dangling ^[0-9a-f]{{64}}$ (daemon indisponível na simulação).')
+            return 0
+        fail(f'Falha ao listar volumes em {label}: {err or "erro desconhecido"}')
+    anon_vols = [line.strip() for line in out.splitlines() if ANON_VOLUME_RE.fullmatch(line.strip())]
+    if not anon_vols:
+        prefix = '[dry-run] ' if dry_run else ''
+        print(f'{prefix}{label}: nenhum volume anônimo (64 hex) sem vínculo encontrado.')
+        return 0
+    for idx in range(0, len(anon_vols), 100):
+        run_prune_step(label, [*base_cmd, 'volume', 'rm', *anon_vols[idx:idx + 100]], dry_run)
+    return len(anon_vols)
+
+
+def active_vscode_server_commits(cname, candidate_names):
+    """Return commit dir names referenced by an active code-server or node process in cname."""
+    if not candidate_names or not container_is_running(cname):
+        return set()
+    rc, out, _ = capture_optional(['docker', 'exec', cname, 'ps', '-eo', 'comm=,args='])
+    if rc != 0 or not out:
+        return set()
+    candidates = set(candidate_names)
+    active = set()
+    for line in out.splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        comm = text.split(None, 1)[0]
+        for match in re.finditer(r'vscode-server/bin/([^/\s]+)', text):
+            if match.group(1) in candidates:
+                active.add(match.group(1))
+        if comm in ('node', 'code-server') or 'code-server' in text or 'vscode-server' in text:
+            for commit in candidates:
+                if re.search(rf'/bin/{re.escape(commit)}(?:/|\s|$)', text):
+                    active.add(commit)
+    return active
+
+
+def prune_vscode_extensions_cache(env, dry_run):
+    """Clean cached extension packages under vault/_local/<env>/vscode-server/extensionsCache/*."""
+    cache_dir = ROOT / 'vault/_local' / env / 'vscode-server/extensionsCache'
+    if cache_dir.is_symlink() or not cache_dir.is_dir():
+        return 0
+    entries = sorted(cache_dir.iterdir(), key=lambda p: p.name)
+    if not entries:
+        return 0
+    if not dry_run:
+        print(f'-> {env} vscode extensionsCache ({len(entries)} item(ns))')
+    for entry in entries:
+        _remove_fs_entry(entry, f'{env} vscode extensionsCache', dry_run)
+    return len(entries)
+
+
+def prune_vscode_old_bins(env, dry_run):
+    """Prune old commit dirs under vscode-server/bin/* keeping newest by mtime and any active one."""
+    bin_dir = ROOT / 'vault/_local' / env / 'vscode-server/bin'
+    if bin_dir.is_symlink() or not bin_dir.is_dir():
+        return 0
+    commit_dirs = [p for p in sorted(bin_dir.iterdir(), key=lambda x: x.name)
+                   if not p.is_symlink() and p.is_dir()]
+    if len(commit_dirs) <= 1:
+        return 0
+    newest = max(commit_dirs, key=lambda p: (p.lstat().st_mtime_ns, p.name))
+    keep = {newest.name}
+    keep.update(active_vscode_server_commits(container_name(env), [p.name for p in commit_dirs]))
+    stale = [p for p in commit_dirs if p.name not in keep]
+    if not stale:
+        return 0
+    kept_label = ', '.join(sorted(keep))
+    if not dry_run:
+        print(f'-> {env} vscode bin (mantendo: {kept_label})')
+    for entry in stale:
+        _remove_fs_entry(entry, f'{env} vscode bin (mantendo: {kept_label})', dry_run)
+    return len(stale)
+
+
+def prune_agy_old_binaries(dry_run):
+    """Remove orphaned vault/shared/bin/agy.*.old files."""
+    shared_bin = ROOT / 'vault/shared/bin'
+    if shared_bin.is_symlink() or not shared_bin.is_dir():
+        return 0
+    stale = [p for p in sorted(shared_bin.glob('agy.*.old'), key=lambda x: x.name)
+             if not p.is_symlink() and p.is_file()]
+    if not stale:
+        return 0
+    if not dry_run:
+        print(f'-> agy binários órfãos ({len(stale)} arquivo(s))')
+    for entry in stale:
+        _remove_fs_entry(entry, 'agy binários órfãos', dry_run)
+    return len(stale)
+
+
+def resolve_codex_current_release(daemon_dir, release_names):
+    """Resolve the release name referenced by app-server-daemon 'current' symlink or file."""
+    for cur in (daemon_dir / 'current', daemon_dir / 'releases/current'):
+        if cur.is_symlink():
+            raw_target = os.readlink(cur).rstrip('/')
+            parts = PurePosixPath(raw_target).parts
+            if 'releases' in parts:
+                idx = parts.index('releases')
+                if idx + 1 < len(parts) and parts[idx + 1] in release_names:
+                    return parts[idx + 1]
+            leaf = PurePosixPath(raw_target).name
+            if leaf in release_names:
+                return leaf
+            try:
+                rel = cur.resolve().relative_to((daemon_dir / 'releases').resolve())
+                if rel.parts and rel.parts[0] in release_names:
+                    return rel.parts[0]
+            except (OSError, ValueError):
+                pass
+        elif cur.is_file():
+            text = cur.read_text(encoding='utf-8', errors='replace').strip()
+            if not text:
+                continue
+            first = text.splitlines()[0].strip().rstrip('/')
+            if first in release_names:
+                return first
+            parts = PurePosixPath(first).parts
+            if 'releases' in parts:
+                idx = parts.index('releases')
+                if idx + 1 < len(parts) and parts[idx + 1] in release_names:
+                    return parts[idx + 1]
+            leaf = PurePosixPath(first).name
+            for candidate in (leaf, leaf.lstrip('v'), f'v{leaf}'):
+                if candidate in release_names:
+                    return candidate
+    return None
+
+
+def prune_codex_daemon_releases(codex_profiles, dry_run):
+    """Remove old Codex app-server-daemon releases keeping current or newest by mtime."""
+    removed = 0
+    for profile in codex_profiles:
+        daemon_dir = ROOT / 'vault/codex' / profile / 'packages/app-server-daemon'
+        releases_dir = daemon_dir / 'releases'
+        if daemon_dir.is_symlink() or releases_dir.is_symlink() or not releases_dir.is_dir():
+            continue
+        release_dirs = [p for p in sorted(releases_dir.iterdir(), key=lambda x: x.name)
+                        if not p.is_symlink() and p.is_dir()]
+        if len(release_dirs) <= 1:
+            continue
+        kept = resolve_codex_current_release(daemon_dir, {p.name for p in release_dirs})
+        if kept is None:
+            kept = max(release_dirs, key=lambda p: (p.lstat().st_mtime_ns, p.name)).name
+        stale = [p for p in release_dirs if p.name != kept]
+        if not stale:
+            continue
+        if not dry_run:
+            print(f'-> codex ({profile}) app-server-daemon releases (mantendo: {kept})')
+        for entry in stale:
+            _remove_fs_entry(entry, f'codex ({profile}) releases (mantendo: {kept})', dry_run)
+            removed += 1
+    return removed
+
+
+def _prune_session_tree(root_dir, cutoff_ts, label, dry_run, only_jsonl=False):
+    """Prune expired session files and resulting empty subdirectories under root_dir."""
+    if root_dir.is_symlink() or not root_dir.is_dir():
+        return 0
+    skip_names = PROTECTED_AGENT_NAMES | ({'memory'} if only_jsonl else set())
+    removed_files = 0
+    pending_dirs = []
+
+    def _walk(directory, is_root):
+        nonlocal removed_files
+        orig_mtime = directory.lstat().st_mtime
+        kept_any = False
+        had_removed = False
+        for entry in sorted(directory.iterdir(), key=lambda p: p.name):
+            if entry.name in skip_names or entry.is_symlink():
+                kept_any = True
+                continue
+            if entry.is_dir():
+                sub_removed, sub_had = _walk(entry, False)
+                if sub_had:
+                    had_removed = True
+                if not sub_removed:
+                    kept_any = True
+            elif entry.is_file():
+                if only_jsonl and entry.suffix != '.jsonl':
+                    kept_any = True
+                    continue
+                if entry.lstat().st_mtime < cutoff_ts:
+                    _remove_fs_entry(entry, label, dry_run)
+                    had_removed = True
+                    removed_files += 1
+                else:
+                    kept_any = True
+            else:
+                kept_any = True
+        if not is_root and not kept_any and (had_removed or orig_mtime < cutoff_ts):
+            pending_dirs.append(directory)
+            return True, True
+        return False, had_removed
+
+    _walk(root_dir, True)
+    for empty_dir in pending_dirs:
+        if dry_run:
+            print(f'[dry-run] {label}: remover pasta vazia {empty_dir}')
+        else:
+            empty_dir.rmdir()
+    return removed_files + len(pending_dirs)
+
+
+def target_agent_profiles(cli, target_arg):
+    """Return sorted profile names for cli matching target_arg ('all' or env name)."""
+    base = ROOT / 'vault' / cli
+    if base.is_symlink() or not base.is_dir():
+        return []
+    if target_arg == 'all':
+        return [p.name for p in sorted(base.iterdir(), key=lambda x: x.name)
+                if not p.is_symlink() and p.is_dir()]
+    prof = active_profiles(target_arg)[cli]
+    pdir = base / prof
+    return [prof] if (not pdir.is_symlink() and pdir.is_dir()) else []
+
+
 def prune(args):
-    """Clean build caches, dangling resources, package caches and /tmp safely without restarting environments."""
-    parser = argparse.ArgumentParser(prog='dev-ctl prune',
-                                     description='Limpa build cache DinD, imagens órfãs, caches de pacotes e /tmp sem reiniciar ambientes')
+    """Clean build caches, dangling resources, package caches, /tmp, VS Code caches and agent data safely."""
+    parser = argparse.ArgumentParser(
+        prog='dev-ctl prune',
+        description='Limpa build cache DinD, recursos órfãos, caches de pacotes, /tmp, VS Code e dados de agentes',
+    )
     parser.add_argument('target', nargs='?', default='all', help='Ambiente ou all')
     parser.add_argument('--dind', action='store_true', help='Limpar build cache e imagens órfãs no DinD')
     parser.add_argument('--caches', action='store_true', help='Limpar caches de uv, pip, npm e pnpm nos containers ativos e legado agy no host')
@@ -1575,26 +1813,66 @@ def prune(args):
                         help='Remover containers parados ou criados no DinD (requer confirmação)')
     parser.add_argument('--volumes', action='store_true',
                         help='Remover volumes sem uso no escopo selecionado (requer confirmação)')
+    parser.add_argument('--anonymous-volumes', action='store_true',
+                        help='Remover apenas volumes anônimos (64 hex) sem vínculo no DinD e no host com --host (requer confirmação)')
+    parser.add_argument('--vscode-cache', action='store_true',
+                        help='Limpar extensionsCache e versões antigas em vscode-server/bin mantendo a mais recente e ativas')
+    parser.add_argument('--agent-data', action='store_true',
+                        help='Limpar agy.*.old, releases antigas do Codex e sessões antigas de Claude/Codex (requer confirmação para retenção)')
+    parser.add_argument('--older-than', default=None, metavar='DIAS',
+                        help='Idade mínima em dias para retenção em --agent-data (ex.: 30d ou 30; padrão: 30)')
+    parser.add_argument('--safe-auto', action='store_true',
+                        help='Preset não-destrutivo sem confirmação: DinD (com limite configurado), caches, extensionsCache, agy.*.old e releases antigas do Codex')
     parser.add_argument('--reserved-space', '--keep-storage', dest='reserved_space',
                         help='Espaço mínimo a manter no build cache DinD (ex.: 5GB)')
-    parser.add_argument('--dry-run', action='store_true', help='Exibir comandos sem executá-los')
+    parser.add_argument('--dry-run', action='store_true', help='Exibir comandos e remoções sem executá-los')
     parser.add_argument('-y', '--yes', action='store_true', help='Confirmar ações destrutivas sem prompt')
     opts = parser.parse_args(args)
     settings()
+
     if opts.reserved_space is not None:
         opts.reserved_space = normalize_size(opts.reserved_space, 'Espaço reservado', allow_zero=True)
     tmp_age = normalize_tmp_age(opts.tmp_max_age)
-    if not (opts.dind or opts.caches or opts.host or opts.tmp):
+
+    if opts.older_than is not None:
+        if not opts.agent_data:
+            fail('--older-than só pode ser usado junto com --agent-data.')
+        older_than_days = parse_older_than_days(opts.older_than)
+    else:
+        older_than_days = DEFAULT_AGENT_RETENTION_DAYS
+
+    if opts.safe_auto and (opts.include_all or opts.stopped_containers or opts.volumes or opts.anonymous_volumes):
+        fail('--safe-auto é não-destrutivo e não pode ser combinado com --all, --stopped-containers, --volumes ou --anonymous-volumes.')
+
+    explicit_scope = (
+        opts.dind or opts.caches or opts.tmp or opts.host
+        or opts.vscode_cache or opts.agent_data
+        or opts.anonymous_volumes or opts.safe_auto
+    )
+    if not explicit_scope:
         opts.dind = True
         opts.caches = True
         opts.tmp = True
-    elif opts.target != 'all' and not (opts.dind or opts.caches or opts.tmp):
+    elif opts.target != 'all' and not (
+        opts.dind or opts.caches or opts.tmp or opts.vscode_cache
+        or opts.agent_data or opts.anonymous_volumes or opts.safe_auto
+    ):
+        opts.dind = True
+        opts.caches = True
+        opts.tmp = True
+    elif not opts.host and not opts.dind and (opts.include_all or opts.stopped_containers or opts.volumes):
+        opts.dind = True
+        opts.caches = True
+        opts.tmp = True
+
+    if opts.safe_auto:
         opts.dind = True
         opts.caches = True
         opts.tmp = True
     targets = env_names() if opts.target == 'all' else [name(opts.target)]
     for env in targets:
         env_config(env)
+
     destructive = []
     if opts.include_all:
         destructive.append('remover TODAS as imagens sem container associado e containers parados (--all)')
@@ -1602,6 +1880,11 @@ def prune(args):
         destructive.append('remover containers parados/criados no DinD (--stopped-containers)')
     if opts.volumes:
         destructive.append('remover volumes sem uso (--volumes)')
+    elif opts.anonymous_volumes:
+        destructive.append('remover volumes anônimos sem vínculo (64 hex) (--anonymous-volumes)')
+    if opts.agent_data:
+        destructive.append(f'remover sessões de Claude/Codex com mais de {older_than_days} dia(s) (--agent-data)')
+
     if destructive and not opts.dry_run and not opts.yes:
         if not sys.stdin.isatty():
             fail('Ação destrutiva sem terminal interativo; revise com --dry-run ou confirme com --yes.')
@@ -1609,31 +1892,39 @@ def prune(args):
         if input('Confirmar limpeza? [s/N] ').strip().lower() != 's':
             print('Cancelado.')
             return
-    if not opts.dry_run and (opts.dind or opts.caches or opts.host or opts.tmp):
+    needs_docker = bool(opts.host or ((opts.dind or opts.caches or opts.tmp or opts.anonymous_volumes) and targets))
+    if not opts.dry_run and needs_docker:
         docker_ready()
-    if not targets and not opts.host:
-        if opts.caches:
-            prune_legacy_agy_files(opts.dry_run)
+
+    has_global_work = bool(opts.host or opts.caches or opts.agent_data or opts.safe_auto)
+    if not targets and not has_global_work:
         print('Nenhum ambiente configurado.')
         return
+
     for env in targets:
         cname = container_name(env)
         dind = cname + '-docker'
-        if opts.dind:
+        if opts.dind or opts.anonymous_volumes:
             if not opts.dry_run and not container_is_running(dind):
                 print(f'{env}: daemon DinD parado; ignorado.')
             else:
                 base = ['docker', 'exec', dind, 'docker', '-H', DIND_SOCKET]
-                if opts.stopped_containers or opts.include_all:
-                    run_prune_step(f'{env} DinD containers parados', [*base, 'container', 'prune', '-f'], opts.dry_run)
-                img_flags = ['-af'] if opts.include_all else ['-f']
-                run_prune_step(f'{env} DinD imagens', [*base, 'image', 'prune', *img_flags], opts.dry_run)
-                builder_cmd = [*base, 'builder', 'prune', '-af']
-                if opts.reserved_space:
-                    builder_cmd += ['--reserved-space', opts.reserved_space]
-                run_prune_step(f'{env} DinD build cache', builder_cmd, opts.dry_run)
-                if opts.volumes:
-                    run_prune_step(f'{env} DinD volumes', [*base, 'volume', 'prune', '-f'], opts.dry_run)
+                if opts.dind:
+                    if opts.stopped_containers or opts.include_all:
+                        run_prune_step(f'{env} DinD containers parados', [*base, 'container', 'prune', '-f'], opts.dry_run)
+                    img_flags = ['-af'] if opts.include_all else ['-f']
+                    run_prune_step(f'{env} DinD imagens', [*base, 'image', 'prune', *img_flags], opts.dry_run)
+                    builder_cmd = [*base, 'builder', 'prune', '-af']
+                    reserved = opts.reserved_space
+                    if reserved is None and opts.safe_auto:
+                        reserved = dind_cache_limit(env_config(env))
+                    if reserved:
+                        builder_cmd += ['--reserved-space', reserved]
+                    run_prune_step(f'{env} DinD build cache', builder_cmd, opts.dry_run)
+                    if opts.volumes:
+                        run_prune_step(f'{env} DinD volumes', [*base, 'volume', 'prune', '-f'], opts.dry_run)
+                if opts.anonymous_volumes and not opts.volumes:
+                    prune_anonymous_volumes(f'{env} DinD volumes anônimos', base, opts.dry_run)
         if opts.caches:
             if not opts.dry_run and not container_is_running(cname):
                 print(f'{env}: container parado; ignorando limpeza de caches internos.')
@@ -1656,13 +1947,45 @@ def prune(args):
                 run_prune_step(f'{env} limpeza de /tmp',
                                ['docker', 'exec', cname, 'dev-tmp-clean', '--max-age-hours', tmp_age],
                                opts.dry_run)
-    if opts.caches:
-        prune_legacy_agy_files(opts.dry_run)
+        if opts.vscode_cache or opts.safe_auto:
+            prune_vscode_extensions_cache(env, opts.dry_run)
+        if opts.vscode_cache:
+            prune_vscode_old_bins(env, opts.dry_run)
+
+    if opts.caches and not (opts.agent_data or opts.safe_auto):
+        prune_agy_old_binaries(opts.dry_run)
     if opts.host:
         img_flags = ['-af'] if opts.include_all else ['-f']
         run_prune_step('host Docker imagens', ['docker', 'image', 'prune', *img_flags], opts.dry_run)
         if opts.volumes:
             run_prune_step('host Docker volumes', ['docker', 'volume', 'prune', '-f'], opts.dry_run)
+        elif opts.anonymous_volumes:
+            prune_anonymous_volumes('host Docker volumes anônimos', ['docker'], opts.dry_run)
+
+    if opts.agent_data or opts.safe_auto:
+        prune_agy_old_binaries(opts.dry_run)
+        codex_profiles = target_agent_profiles('codex', opts.target)
+        prune_codex_daemon_releases(codex_profiles, opts.dry_run)
+
+    if opts.agent_data:
+        cutoff_ts = time.time() - (older_than_days * 86400)
+        for profile in target_agent_profiles('claude', opts.target):
+            _prune_session_tree(
+                ROOT / 'vault/claude' / profile / 'projects',
+                cutoff_ts,
+                f'claude ({profile}) sessions',
+                opts.dry_run,
+                only_jsonl=True,
+            )
+        for profile in target_agent_profiles('codex', opts.target):
+            _prune_session_tree(
+                ROOT / 'vault/codex' / profile / 'sessions',
+                cutoff_ts,
+                f'codex ({profile}) sessions',
+                opts.dry_run,
+                only_jsonl=False,
+            )
+
     if opts.dry_run:
         print('Simulação concluída (--dry-run): nenhuma alteração aplicada.')
 
@@ -1714,7 +2037,13 @@ def main(argv=None):
   mounts [AMBIENTE]                    Listar montagens
   status [--json]                     Descoberta sem alterar arquivos
   disk [AMBIENTE|all] [--json] [--deep]  Inspecionar uso de disco
-  prune [AMBIENTE|all] [opções]       Limpar cache DinD, órfãos, caches e /tmp
+  prune [AMBIENTE|all] [opções]       Limpar cache DinD, órfãos, caches, /tmp, VS Code e agentes
+    prune --safe-auto                 Limpeza segura automática (DinD c/ limite, caches, /tmp, extensionsCache, agy.*.old, releases Codex)
+    prune --tmp [--tmp-max-age 48h]   Limpar arquivos antigos e inativos em /tmp dos containers
+    prune --anonymous-volumes [--host] [--yes]  Remover apenas volumes anônimos (64 hex) sem vínculo
+    prune --vscode-cache              Limpar extensionsCache e versões antigas em vscode-server/bin
+    prune --agent-data [--older-than 30d] [--yes]  Limpar agy.*.old, releases Codex e sessões antigas
+    prune --help                      Todas as opções (--dind, --caches, --tmp, --all, --volumes, --dry-run)
   profile add CLI PERFIL              Criar perfil (claude|codex|agy|gh)
   profile list                       Listar perfis
   switch AMBIENTE CLI PERFIL          Seleção persistente
